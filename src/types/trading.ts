@@ -1,8 +1,7 @@
-export type Timeframe = 'M1' | 'M5' | 'M15' | 'H1' | 'H4';
-export type OrderType = 'BUY' | 'SELL';
+export type SignalDirection = 'BUY' | 'SELL' | 'NONE';
 
 export interface Candle {
-  time: number;
+  time: number; // epoch ms
   open: number;
   high: number;
   low: number;
@@ -10,227 +9,112 @@ export interface Candle {
   volume: number;
 }
 
-export interface IndicatorValues {
-  ema20: number;
-  ema50: number;
-  ema200: number;
-  superTrend: {
-    direction: 'UP' | 'DOWN';
-    value: number;
-  };
-  rsi: number;
-  macd: {
-    macd: number;
-    signal: number;
-    histogram: number;
-  };
-  bollinger: {
-    upper: number;
-    lower: number;
-    middle: number;
-    bandwidth: number;
-    isSqueezing: boolean;
-  };
-  supportLevels: number[];
-  resistanceLevels: number[];
-  nearestSupport: number;
-  nearestResistance: number;
-  smc: {
-    fvgType: 'BULLISH' | 'BEARISH' | 'NONE';
-    top: number;
-    bottom: number;
-    isMitigated: boolean;
-  };
-}
-
-export interface ConfluenceCriterion {
-  id: string;
-  name: string;
-  description: string;
-  maxScore: number;
-  score: number;
-  passed: boolean;
-  weight: number;
-  detail: string;
-  badge: string;
-}
-
-export type TrendBias = 'BULLISH' | 'BEARISH' | 'NEUTRAL';
-
-export interface HTFTrendContext {
-  m15Trend: TrendBias;
-  h1Trend: TrendBias;
-  m15Ema20: number;
-  m15Ema50: number;
-  h1Ema20: number;
-  h1Ema50: number;
+export interface UsdThbQuote {
+  rate: number;
+  source: string;
   updatedAt: number;
 }
 
-export interface Layer2Criterion {
-  id: string;
-  name: string;
-  maxScore: number;
-  score: number;
+export interface XauSpotQuote {
+  bid: number;
+  ask: number;
+  price: number;
+  change1h: number;
+  change1hPct: number;
+  source: string;
+  timestamp: number;
+}
+
+export interface MeGoldSettings {
+  multiplier: number; // Default 0.4742 (ME GOLD 96.5% Baht formula)
+  primeStartMinutes: number; // Default 9*60 + 30 = 570 (09:30 UTC+7)
+  primeEndMinutes: number; // Default 23*60 + 30 = 1410 (23:30 UTC+7)
+  emaFastPeriod: number; // Default 50
+  emaSlowPeriod: number; // Default 200
+  rsiPeriod: number; // Default 14
+  rsiBuyMax: number; // Default 38
+  rsiSellMin: number; // Default 70
+  bbPeriod: number; // Default 20
+  bbStdDev: number; // Default 2
+  cooldownHours: number; // Default 4
+  autoScanEnabled: boolean;
+  autoTelegramEnabled: boolean;
+  autoMorningReportEnabled: boolean;
+  soundEnabled: boolean;
+  telegramBotToken: string;
+  telegramChatId: string;
+}
+
+export interface BollingerPoint {
+  upper: number | null;
+  middle: number | null;
+  lower: number | null;
+}
+
+export interface IndicatorSeries {
+  ema50: Array<number | null>;
+  ema200: Array<number | null>;
+  rsi: Array<number | null>;
+  bb: BollingerPoint[];
+}
+
+export interface FilterCheckResult {
+  key: 'primeTime' | 'majorTrend' | 'rsiHook' | 'bbCooldown';
+  title: string;
   passed: boolean;
+  directionTag?: 'BUY' | 'SELL' | 'NONE';
+  summary: string;
   detail: string;
 }
 
-export interface Layer2Analysis {
-  sniperScore: number; // 0 - 100
-  sniperThreshold: number; // e.g. 85
-  passed: boolean;
-  profitGrade: 'A++ SNIPER' | 'A+ PRIME' | 'B STANDARD' | 'REJECTED';
-  expectedProfitLabel: string;
-  clearancePips: number;
-  atrPips: number;
-  volumeRatio: number;
-  rejectionReasons: string[];
-  criteria: Layer2Criterion[];
-}
-
-export interface AntiSpamStatus {
-  canSend: boolean;
-  blockReason: string | null;
-  cooldownRemainingSec: number;
-  isSameWaveLocked: boolean;
-  signalsSentToday: number;
-  maxSignalsPerDay: number;
-}
-
-export interface ConfluenceResult {
-  totalScore: number; // 0 - 100%
-  threshold: number;  // Default 90%
-  grade: 'A+' | 'A' | 'B' | 'WAIT';
-  direction: 'BUY' | 'SELL' | 'NEUTRAL';
-  meetsThreshold: boolean;
-  criteria: ConfluenceCriterion[];
-  timestamp: number;
-  suggestedEntry: number;
-  suggestedSl: number;
-  suggestedTp: number;
-  slPips: number;
-  tpPips: number;
-  rrRatio: number;
-  slRiskPercent: number; // <= 5%
-  tpTargetPercent: number; // ~10%
-  layer2?: Layer2Analysis;
-}
-
-export interface Position {
-  id: string;
-  ticket: number;
-  broker: string;
-  symbol: string;
-  type: OrderType;
-  lots: number;
-  entryPrice: number;
-  currentPrice: number;
-  sl: number;
-  tp: number;
-  pnlUsd: number;
-  pnlThb: number;
-  pnlPips: number;
-  openTime: number;
-  isBreakevenLocked: boolean;
-  status: 'OPEN' | 'CLOSED';
-  closePrice?: number;
-  closeTime?: number;
-  closeReason?: 'TP_HIT' | 'SL_HIT' | 'MANUAL_CLOSE' | 'KILL_SWITCH';
-}
-
-export interface TradingStats {
-  totalTrades: number;
-  winTrades: number;
-  lossTrades: number;
-  winRate: number;
-  profitFactor: number;
-  netProfitUsd: number;
-  netProfitThb: number;
-  maxDrawdownPercent: number;
-  avgWinUsd: number;
-  avgLossUsd: number;
-  confluenceHitsCount: number;
-}
-
-export interface AccountState {
-  broker: string;
-  server: string;
-  accountNumber: string;
-  accountType: string;
-  balance: number;
-  equity: number;
-  margin: number;
-  freeMargin: number;
-  marginLevel: number;
-  leverage: string;
-  currency: 'USD' | 'THB';
+export interface MeGoldEvaluation {
+  ready: boolean;
+  barsCount: number;
+  thailandDateKey: string; // YYYY-MM-DD in UTC+7
+  thailandTimeText: string; // HH:mm:ss
+  isMorningReportWindow: boolean; // 09:30 - 09:45 UTC+7
+  xauUsdPrice: number;
   usdThbRate: number;
-}
-
-export interface UserSettings {
-  symbol: 'XAUUSDc' | 'XAUUSD';
-  priceOffset: number; // Calibration offset vs Exness server price
-  confluenceThreshold: number; // 90% default
-  sniperFilterEnabled: boolean; // Layer-2 High-Profit Filter toggle
-  sniperThreshold: number; // 85% default for Layer 2
-  signalCooldownMinutes: number; // Anti-spam cooldown (default 30 mins)
-  sameWaveLockEnabled: boolean; // Block duplicate signals in the same active wave
-  maxSignalsPerDay: number; // Daily cap to ensure only best setups
-  autoTrade: boolean;
-  maxOpenPositions: number; // 1 (Anti-hedging single order)
-  lotMode: 'PERCENT_RISK' | 'FIXED_LOT';
-  riskPercent: number; // <= 5% (default 2%)
-  fixedLotSize: number; // 0.01 default
-  tpTargetPercent: number; // ~10% target
-  slMaxPercent: number; // strictly <= 5%
-  slPipsDefault: number;
-  tpPipsDefault: number;
-  autoBreakevenEnabled: boolean;
-  autoBreakevenTriggerPips: number;
-  trailingStopEnabled: boolean;
-  trailingStopDistancePips: number;
-  telegramBotToken: string;
-  telegramChatId: string;
-  telegramEnabled: boolean;
-  autoSendSignalToTelegram: boolean; // Auto dispatch signal to Telegram when Layer 1 & Layer 2 match
-  soundEnabled: boolean;
-  showIndicators: {
-    ema: boolean;
-    supertrend: boolean;
-    bollinger: boolean;
-    smcFvg: boolean;
-    supportResistance: boolean;
+  thaiGoldPrice: number; // XAUUSD * USD/THB * multiplier
+  ema50: number;
+  ema200: number;
+  rsiPrev: number;
+  rsiCurr: number;
+  bbUpper: number;
+  bbMiddle: number;
+  bbLower: number;
+  cooldownActive: boolean;
+  cooldownRemainingMs: number;
+  filters: {
+    primeTime: FilterCheckResult;
+    majorTrend: FilterCheckResult;
+    rsiHook: FilterCheckResult;
+    bbCooldown: FilterCheckResult;
   };
+  allPassed: boolean;
+  signal: SignalDirection;
+  evaluatedBarTime: number;
+  series: IndicatorSeries;
 }
 
-export interface TradeSignal {
-  id: string;
-  timestamp: number;
-  type: OrderType;
-  symbol: string;
-  entryPrice: number;
-  sl: number;
-  tp: number;
-  slPips: number;
-  tpPips: number;
-  rrRatio: number;
-  confluenceScore: number;
-  sniperScore?: number;
-  grade: 'A+' | 'A' | 'B';
-  lotSize: number;
-  status: 'ACTIVE' | 'HIT_TP' | 'HIT_SL' | 'EXPIRED';
-  sentToTelegram: boolean;
-}
-
-export interface NotificationLog {
+export interface TradeLogEntry {
   id: string;
   timestamp: string;
-  title: string;
-  message: string;
-  type: 'SIGNAL_BUY' | 'SIGNAL_SELL' | 'TP_HIT' | 'SL_HIT' | 'KILL_SWITCH' | 'TEST';
-  channel?: 'TELEGRAM' | 'SYSTEM';
-  success: boolean;
+  thailandTime: string;
+  type: 'BUY' | 'SELL' | 'MORNING_REPORT' | 'TEST';
+  thaiGoldPrice: number;
+  xauUsdPrice: number;
+  usdThbRate: number;
+  multiplier: number;
+  ema50: number;
+  ema200: number;
+  rsiPrev: number;
+  rsiCurr: number;
+  bbUpper: number;
+  bbLower: number;
+  telegramSent: boolean;
+  telegramStatus: string;
+  note: string;
 }
 
 export interface TelegramEnvStatus {

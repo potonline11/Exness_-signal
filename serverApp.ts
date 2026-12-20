@@ -1,34 +1,35 @@
 import express from 'express';
 import dotenv from 'dotenv';
-import type { Candle, HTFTrendContext, TrendBias } from './src/types/trading.js';
+import type { Candle, MeGoldSettings, UsdThbQuote, XauSpotQuote } from './src/types/trading.js';
 import {
-  computeAllIndicators,
-  evaluateConfluence,
+  DEFAULT_MEGOLD_SETTINGS,
+  evaluateMeGold1H,
+  formatTelegramMorningReport,
   formatTelegramSignalMessage
-} from './src/utils/technicalAnalysis.js';
+} from './src/utils/meGoldEngine.js';
 
 dotenv.config();
 
-// In-memory trade signal and webhook event logs
-interface WebhookEvent {
+const notificationLogs: Array<{
   id: string;
   timestamp: string;
-  type: string;
-  symbol: string;
-  price?: number;
-  data: Record<string, any>;
-}
+  message: string;
+  success: boolean;
+  target: string;
+}> = [];
 
-const webhookEvents: WebhookEvent[] = [];
-const notificationLogs: Array<{ id: string; timestamp: string; message: string; success: boolean; target: string }> = [];
-
-// Warm-instance Cron anti-spam state
+// Warm-instance server cron state (4h signal cooldown + 1x/day morning report)
 const cronState = {
-  lastSignalAt: 0,
-  lastDirection: '' as '' | 'BUY' | 'SELL',
-  lastCandleTime: 0,
-  signalsSentDate: '',
-  signalsSentToday: 0
+  lastSignalAlertAt: 0,
+  lastSignalDirection: '' as '' | 'BUY' | 'SELL',
+  lastMorningReportDate: ''
+};
+
+// Cached USD/THB exchange rate (refreshed every 60s)
+let cachedUsdThb: UsdThbQuote = {
+  rate: 34.25,
+  source: 'Cached Reference Rate',
+  updatedAt: 0
 };
 
 function getEnvTelegramCredentials() {
@@ -39,6 +40,14 @@ function getEnvTelegramCredentials() {
   return { envBotToken, envChatId };
 }
 
+function isValidTelegramTokenFormat(token: string): boolean {
+  return /^[0-9]{5,15}:[A-Za-z0-9_-]{20,80}$/.test(token);
+}
+
+function isValidChatIdFormat(chatId: string): boolean {
+  return /^-?[0-9]{4,20}$/.test(chatId) || /^@[A-Za-z0-9_]{5,32}$/.test(chatId);
+}
+
 async function dispatchTelegramSend(params: {
   botToken?: string;
   chatId?: string;
@@ -46,8 +55,8 @@ async function dispatchTelegramSend(params: {
   parseMode?: string;
 }) {
   const { envBotToken, envChatId } = getEnvTelegramCredentials();
-  const uiToken = (params.botToken || '').trim();
-  const uiChatId = (params.chatId || '').trim();
+  const uiToken = typeof params.botToken === 'string' ? params.botToken.trim() : '';
+  const uiChatId = typeof params.chatId === 'string' ? params.chatId.trim() : '';
 
   const activeToken = uiToken || envBotToken;
   const activeChatId = uiChatId || envChatId;
@@ -55,60 +64,70 @@ async function dispatchTelegramSend(params: {
     ? 'ui_override'
     : envBotToken && envChatId
     ? 'env_secrets'
-    : 'simulation';
+    : 'unconfigured';
 
-  const isSimulated = !activeToken ||
-    !activeChatId ||
-    activeToken.toUpperCase() === 'DEMO' ||
-    activeToken.toUpperCase().includes('TEST') ||
-    activeChatId.toUpperCase().includes('DEMO');
-
-  if (isSimulated) {
-    const logEntry = {
-      id: 'tg_msg_' + Date.now(),
-      timestamp: new Date().toISOString(),
-      message: params.message,
-      success: true,
-      target: `Telegram Group Simulation (${activeChatId || '-100...Demo'})`
-    };
-    notificationLogs.unshift(logEntry);
-    if (notificationLogs.length > 50) notificationLogs.pop();
-
+  if (!activeToken || !activeChatId) {
     return {
-      status: 200,
+      status: 400,
       body: {
-        success: true,
-        mode: 'simulated',
-        usedSource: 'simulation',
-        message: 'ส่งการแจ้งเตือน Telegram จำลองสำเร็จ! (กรุณาระบุ TELEGRAM_BOT_TOKEN และ TELEGRAM_CHAT_ID ใน Secrets/Environment Variables เพื่อส่งเข้ากลุ่มจริง)',
-        log: logEntry
+        success: false,
+        mode: 'unconfigured',
+        usedSource,
+        error:
+          'กรุณากรอก Telegram Bot Token และ Chat ID ในหน้าต่างตั้งค่า หรือกำหนดไว้ใน Environment Secrets'
       }
     };
   }
 
-  const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: activeChatId,
-      text: params.message,
-      parse_mode: params.parseMode || 'HTML',
-      disable_web_page_preview: true
-    }),
-    signal: AbortSignal.timeout(7000)
-  });
+  if (!isValidTelegramTokenFormat(activeToken)) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        error: 'รูปแบบ Telegram Bot Token ไม่ถูกต้อง'
+      }
+    };
+  }
+
+  if (!isValidChatIdFormat(activeChatId)) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        error: 'รูปแบบ Telegram Chat ID ไม่ถูกต้อง'
+      }
+    };
+  }
+
+  const safeParseMode = params.parseMode === 'Markdown' ? 'Markdown' : 'HTML';
+  const safeMessage = String(params.message || '').slice(0, 4000);
+
+  const response = await fetch(
+    `https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendMessage`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: activeChatId,
+        text: safeMessage,
+        parse_mode: safeParseMode,
+        disable_web_page_preview: true
+      }),
+      signal: AbortSignal.timeout(7000)
+    }
+  );
 
   const data = await response.json().catch(() => ({}));
-  const isSuccess = response.ok && data.ok;
+  const isSuccess = Boolean(response.ok && data?.ok);
 
   const logEntry = {
     id: 'tg_msg_' + Date.now(),
     timestamp: new Date().toISOString(),
-    message: params.message,
+    message: safeMessage,
     success: isSuccess,
     target: isSuccess
-      ? `Telegram Group (${usedSource === 'env_secrets' ? 'Environment Secrets' : 'UI'}) -> ${activeChatId}`
-      : `Telegram Error: ${data.description || response.statusText}`
+      ? `Telegram (${usedSource === 'env_secrets' ? 'Env Secrets' : 'Settings'}) -> ${activeChatId}`
+      : `Telegram Error: ${data?.description || response.statusText}`
   };
   notificationLogs.unshift(logEntry);
   if (notificationLogs.length > 50) notificationLogs.pop();
@@ -118,8 +137,7 @@ async function dispatchTelegramSend(params: {
       status: response.status || 400,
       body: {
         success: false,
-        error: data.description || `Telegram API Error (HTTP ${response.status})`,
-        details: data
+        error: data?.description || `Telegram API Error (HTTP ${response.status})`
       }
     };
   }
@@ -130,44 +148,114 @@ async function dispatchTelegramSend(params: {
       success: true,
       mode: 'live',
       usedSource,
-      message: usedSource === 'env_secrets'
-        ? 'ส่งสัญญาณเข้ากลุ่ม Telegram ผ่าน Environment Secrets เรียบร้อยแล้ว!'
-        : 'ส่งสัญญาณเข้ากลุ่ม Telegram เรียบร้อยแล้ว!',
-      data
+      message: 'ส่งข้อความเข้ากลุ่ม Telegram เรียบร้อยแล้ว'
     }
   };
 }
 
-// Helper: Fetch Live Spot XAU/USD quote from Swissquote (with Binance/Yahoo fallback)
-async function fetchLiveSpotQuote(): Promise<{
-  bid: number;
-  ask: number;
-  spreadPips: number;
-  source: string;
-  timestamp: number;
-}> {
-  // 1. Primary: Swissquote Institutional Forex Spot Feed (XAU/USD)
+// Fetch live USD/THB exchange rate with multi-provider fallbacks
+async function fetchUsdThbRate(): Promise<UsdThbQuote> {
+  const now = Date.now();
+  if (cachedUsdThb.updatedAt > 0 && now - cachedUsdThb.updatedAt < 55_000) {
+    return cachedUsdThb;
+  }
+
+  // 1. Primary: Yahoo Finance THB=X
   try {
-    const res = await fetch('https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD', {
-      signal: AbortSignal.timeout(4000)
+    const res = await fetch(
+      'https://query1.finance.yahoo.com/v8/finance/chart/THB=X?interval=5m&range=1d',
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(4500)
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+      if (typeof price === 'number' && price > 20 && price < 60) {
+        cachedUsdThb = {
+          rate: Number(price.toFixed(4)),
+          source: 'Yahoo Finance FX (USD/THB)',
+          updatedAt: now
+        };
+        return cachedUsdThb;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 2. Fallback: Open Exchange Rate API
+  try {
+    const res = await fetch('https://open.er-api.com/v6/latest/USD', {
+      signal: AbortSignal.timeout(4500)
     });
+    if (res.ok) {
+      const data = await res.json();
+      const rate = data?.rates?.THB;
+      if (typeof rate === 'number' && rate > 20 && rate < 60) {
+        cachedUsdThb = {
+          rate: Number(rate.toFixed(4)),
+          source: 'Open ER-API (USD/THB)',
+          updatedAt: now
+        };
+        return cachedUsdThb;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 3. Fallback: Frankfurter ECB Rate
+  try {
+    const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=THB', {
+      signal: AbortSignal.timeout(4500)
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const rate = data?.rates?.THB;
+      if (typeof rate === 'number' && rate > 20 && rate < 60) {
+        cachedUsdThb = {
+          rate: Number(rate.toFixed(4)),
+          source: 'Frankfurter ECB (USD/THB)',
+          updatedAt: now
+        };
+        return cachedUsdThb;
+      }
+    }
+  } catch {
+    // Keep last known cached rate
+  }
+
+  return cachedUsdThb;
+}
+
+// Fetch live XAU/USD spot quote (Swissquote -> Binance PAXG -> Yahoo GC=F)
+async function fetchLiveSpotQuote(): Promise<XauSpotQuote> {
+  try {
+    const res = await fetch(
+      'https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD',
+      { signal: AbortSignal.timeout(4000) }
+    );
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
         for (const serverEntry of data) {
           const profiles = serverEntry?.spreadProfilePrices;
           if (Array.isArray(profiles) && profiles.length > 0) {
-            const elite = profiles.find((p: any) => p.spreadProfile === 'elite') ||
-                          profiles.find((p: any) => p.spreadProfile === 'prime') ||
-                          profiles[0];
+            const elite =
+              profiles.find((p: { spreadProfile?: string }) => p.spreadProfile === 'elite') ||
+              profiles.find((p: { spreadProfile?: string }) => p.spreadProfile === 'prime') ||
+              profiles[0];
             if (elite && typeof elite.bid === 'number' && typeof elite.ask === 'number') {
-              const bid = Number(elite.bid.toFixed(3));
-              const ask = Number(elite.ask.toFixed(3));
-              const spreadPips = Number(((ask - bid) * 10).toFixed(1));
+              const bid = Number(elite.bid.toFixed(2));
+              const ask = Number(elite.ask.toFixed(2));
               return {
                 bid,
                 ask,
-                spreadPips,
+                price: bid,
+                change1h: 0,
+                change1hPct: 0,
                 source: 'Swissquote Live Spot XAU/USD',
                 timestamp: serverEntry.ts || Date.now()
               };
@@ -180,19 +268,20 @@ async function fetchLiveSpotQuote(): Promise<{
     // Fallback below
   }
 
-  // 2. Fallback: Binance PAXGUSDT (1 PAXG = 1 troy oz physical gold)
   try {
     const res = await fetch('https://api.binance.com/api/v3/ticker/bookTicker?symbol=PAXGUSDT', {
       signal: AbortSignal.timeout(4000)
     });
     if (res.ok) {
       const d = await res.json();
-      const bid = Number(parseFloat(d.bidPrice).toFixed(3));
-      const ask = Number((parseFloat(d.askPrice) + 0.24).toFixed(3));
+      const bid = Number(parseFloat(d.bidPrice).toFixed(2));
+      const ask = Number(parseFloat(d.askPrice).toFixed(2));
       return {
         bid,
         ask,
-        spreadPips: Number(((ask - bid) * 10).toFixed(1)),
+        price: bid,
+        change1h: 0,
+        change1hPct: 0,
         source: 'Binance Gold Spot (PAXG/USDT)',
         timestamp: Date.now()
       };
@@ -201,152 +290,86 @@ async function fetchLiveSpotQuote(): Promise<{
     // Fallback below
   }
 
-  // 3. Fallback: Yahoo Finance COMEX Gold Futures GC=F
-  const yRes = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1m&range=1d', {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(4000)
-  });
+  const yRes = await fetch(
+    'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1h&range=5d',
+    {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(4500)
+    }
+  );
   if (yRes.ok) {
     const yData = await yRes.json();
     const meta = yData?.chart?.result?.[0]?.meta;
-    if (meta?.regularMarketPrice) {
-      const bid = Number(meta.regularMarketPrice.toFixed(3));
-      const ask = Number((bid + 0.24).toFixed(3));
+    if (typeof meta?.regularMarketPrice === 'number') {
+      const bid = Number(meta.regularMarketPrice.toFixed(2));
       return {
         bid,
-        ask,
-        spreadPips: 2.4,
-        source: 'COMEX Gold (GC=F)',
+        ask: Number((bid + 0.3).toFixed(2)),
+        price: bid,
+        change1h: 0,
+        change1hPct: 0,
+        source: 'COMEX Gold Futures (GC=F)',
         timestamp: Date.now()
       };
     }
   }
 
-  throw new Error('Unable to fetch live XAUUSD market quote');
+  throw new Error('ไม่สามารถดึงราคา XAUUSD แบบ Real-time ได้ในขณะนี้');
 }
 
-// Helper: Compute EMA values on closing prices
-function computeEmaLast(values: number[], period: number): number {
-  if (values.length === 0) return 0;
-  const k = 2 / (period + 1);
-  let ema = values[0];
-  for (let i = 1; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
-  }
-  return ema;
-}
-
-let cachedHtf: HTFTrendContext | null = null;
-let lastHtfFetchAt = 0;
-
-async function fetchHtfTrendContext(spotBid: number): Promise<HTFTrendContext> {
-  const now = Date.now();
-  if (cachedHtf && now - lastHtfFetchAt < 45_000) {
-    return cachedHtf;
-  }
-
-  const analyzeInterval = async (interval: '15m' | '1h') => {
-    try {
-      const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=${interval}&limit=100`, {
-        signal: AbortSignal.timeout(4000)
-      });
-      if (!res.ok) return null;
-      const klines = await res.json();
-      if (!Array.isArray(klines) || klines.length < 50) return null;
-
-      const rawCloses = klines.map((k: any[]) => parseFloat(k[4]));
-      const basisDelta = spotBid > 0 ? spotBid - rawCloses[rawCloses.length - 1] : 0;
-      const closes = rawCloses.map(c => c + basisDelta);
-      const lastClose = closes[closes.length - 1];
-      const ema20 = Number(computeEmaLast(closes, 20).toFixed(3));
-      const ema50 = Number(computeEmaLast(closes, 50).toFixed(3));
-
-      let trend: TrendBias = 'NEUTRAL';
-      if (lastClose > ema20 && ema20 > ema50) trend = 'BULLISH';
-      else if (lastClose < ema20 && ema20 < ema50) trend = 'BEARISH';
-      else if (lastClose > ema50) trend = 'BULLISH';
-      else if (lastClose < ema50) trend = 'BEARISH';
-
-      return { trend, ema20, ema50 };
-    } catch {
-      return null;
-    }
-  };
-
-  const [m15, h1] = await Promise.all([analyzeInterval('15m'), analyzeInterval('1h')]);
-
-  const result: HTFTrendContext = {
-    m15Trend: m15?.trend ?? cachedHtf?.m15Trend ?? 'NEUTRAL',
-    h1Trend: h1?.trend ?? cachedHtf?.h1Trend ?? 'NEUTRAL',
-    m15Ema20: m15?.ema20 ?? cachedHtf?.m15Ema20 ?? spotBid,
-    m15Ema50: m15?.ema50 ?? cachedHtf?.m15Ema50 ?? spotBid,
-    h1Ema20: h1?.ema20 ?? cachedHtf?.h1Ema20 ?? spotBid,
-    h1Ema50: h1?.ema50 ?? cachedHtf?.h1Ema50 ?? spotBid,
-    updatedAt: now
-  };
-
-  cachedHtf = result;
-  lastHtfFetchAt = now;
-  return result;
-}
-
-async function fetchXauUsdMarketData(timeframeInput: string) {
-  const tf = timeframeInput.toUpperCase();
-  const intervalMap: Record<string, string> = {
-    M1: '1m',
-    M5: '5m',
-    M15: '15m',
-    H1: '1h',
-    H4: '4h'
-  };
-  const binanceInterval = intervalMap[tf] || '1m';
-
+// Fetch >= 250 1H candles (target 300 bars) aligned to live XAUUSD spot
+async function fetchXauUsd1HData(): Promise<{
+  quote: XauSpotQuote;
+  candles: Candle[];
+}> {
   const [quote, klineRes] = await Promise.all([
     fetchLiveSpotQuote(),
-    fetch(`https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=${binanceInterval}&limit=220`, {
-      signal: AbortSignal.timeout(5000)
-    })
+    fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1h&limit=300', {
+      signal: AbortSignal.timeout(5500)
+    }).catch(() => null)
   ]);
 
-  const htfContext = await fetchHtfTrendContext(quote.bid);
   let candles: Candle[] = [];
 
-  if (klineRes.ok) {
+  if (klineRes && klineRes.ok) {
     const rawKlines = await klineRes.json();
-    if (Array.isArray(rawKlines) && rawKlines.length > 0) {
+    if (Array.isArray(rawKlines) && rawKlines.length >= 250) {
       const lastRawClose = parseFloat(rawKlines[rawKlines.length - 1][4]);
       const basisDelta = quote.bid - lastRawClose;
 
-      candles = rawKlines.map((k: any[], idx: number) => {
-        const open = Number((parseFloat(k[1]) + basisDelta).toFixed(3));
-        const high = Number((parseFloat(k[2]) + basisDelta).toFixed(3));
-        const low = Number((parseFloat(k[3]) + basisDelta).toFixed(3));
-        const close = idx === rawKlines.length - 1
-          ? quote.bid
-          : Number((parseFloat(k[4]) + basisDelta).toFixed(3));
+      candles = rawKlines.map((k: Array<string | number>, idx: number) => {
+        const open = Number((parseFloat(String(k[1])) + basisDelta).toFixed(2));
+        const high = Number((parseFloat(String(k[2])) + basisDelta).toFixed(2));
+        const low = Number((parseFloat(String(k[3])) + basisDelta).toFixed(2));
+        const close =
+          idx === rawKlines.length - 1
+            ? quote.bid
+            : Number((parseFloat(String(k[4])) + basisDelta).toFixed(2));
         return {
           time: Number(k[0]),
           open,
           high: Math.max(high, close, open),
           low: Math.min(low, close, open),
           close,
-          volume: Math.round(parseFloat(k[5]) * 100) || 50
+          volume: Math.round(parseFloat(String(k[5])) * 100) || 50
         };
       });
     }
   }
 
-  // Fallback to Yahoo Finance candles if Binance klines failed
-  if (candles.length === 0) {
-    const yInterval = tf === 'M1' ? '1m' : tf === 'M5' ? '5m' : tf === 'M15' ? '15m' : '1h';
-    const yRes = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=${yInterval}&range=5d`, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(5000)
-    });
+  // Fallback: Yahoo Finance GC=F 1H over 1 month (~350-500 1H bars)
+  if (candles.length < 250) {
+    const yRes = await fetch(
+      'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1h&range=1mo',
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(5500)
+      }
+    );
     if (yRes.ok) {
       const yData = await yRes.json();
       const result = yData?.chart?.result?.[0];
-      const timestamps = result?.timestamp || [];
+      const timestamps: number[] = result?.timestamp || [];
       const q = result?.indicators?.quote?.[0] || {};
       const rawList: Candle[] = [];
       for (let i = 0; i < timestamps.length; i++) {
@@ -363,33 +386,55 @@ async function fetchXauUsdMarketData(timeframeInput: string) {
       }
       if (rawList.length > 0) {
         const basisDelta = quote.bid - rawList[rawList.length - 1].close;
-        candles = rawList.slice(-220).map((c, idx, arr) => ({
-          time: c.time,
-          open: Number((c.open + basisDelta).toFixed(3)),
-          high: Number((c.high + basisDelta).toFixed(3)),
-          low: Number((c.low + basisDelta).toFixed(3)),
-          close: idx === arr.length - 1 ? quote.bid : Number((c.close + basisDelta).toFixed(3)),
-          volume: c.volume
-        }));
+        candles = rawList.slice(-300).map((c, idx, arr) => {
+          const open = Number((c.open + basisDelta).toFixed(2));
+          const high = Number((c.high + basisDelta).toFixed(2));
+          const low = Number((c.low + basisDelta).toFixed(2));
+          const close = idx === arr.length - 1 ? quote.bid : Number((c.close + basisDelta).toFixed(2));
+          return {
+            time: c.time,
+            open,
+            high: Math.max(high, close, open),
+            low: Math.min(low, close, open),
+            close,
+            volume: c.volume
+          };
+        });
       }
     }
   }
 
+  if (candles.length >= 2) {
+    const prevClose = candles[candles.length - 2].close;
+    const diff = Number((quote.bid - prevClose).toFixed(2));
+    const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
+    quote.change1h = diff;
+    quote.change1hPct = pct;
+  }
+
+  return { quote, candles };
+}
+
+function parseCronSettings(query: Record<string, unknown>): MeGoldSettings {
+  const multRaw = Number(query.multiplier);
+  const multiplier = Number.isFinite(multRaw) && multRaw > 0.1 && multRaw < 2 ? multRaw : 0.4742;
+  const cdRaw = Number(query.cooldownHours);
+  const cooldownHours = Number.isFinite(cdRaw) && cdRaw >= 0 && cdRaw <= 24 ? cdRaw : 4;
+
   return {
-    timeframe: tf,
-    quote,
-    htfContext,
-    candles
+    ...DEFAULT_MEGOLD_SETTINGS,
+    multiplier,
+    cooldownHours
   };
 }
 
 export function createApiApp(): express.Express {
   const app = express();
 
-  app.use(express.json());
-  app.use(express.urlencoded({ extended: true }));
+  app.use(express.json({ limit: '64kb' }));
+  app.use(express.urlencoded({ extended: true, limit: '64kb' }));
 
-  // API: Check if Telegram Bot credentials are configured via Secrets / Environment Variables
+  // API: Telegram Env Status
   app.get('/api/telegram/status', (_req, res) => {
     const { envBotToken, envChatId } = getEnvTelegramCredentials();
     const maskedChatId = envChatId
@@ -405,27 +450,30 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // API: Auto-detect recent Telegram Groups/Channels via Bot getUpdates
+  // API: Auto-detect Telegram Groups from Bot getUpdates
   app.post('/api/telegram/get-groups', async (req, res) => {
     try {
       const { envBotToken } = getEnvTelegramCredentials();
-      const activeToken = (req.body?.botToken || envBotToken || '').trim();
-      if (!activeToken) {
+      const reqToken = typeof req.body?.botToken === 'string' ? req.body.botToken.trim() : '';
+      const activeToken = reqToken || envBotToken;
+
+      if (!activeToken || !isValidTelegramTokenFormat(activeToken)) {
         return res.status(400).json({
           success: false,
-          error: 'กรุณาระบุ Telegram Bot Token ก่อนค้นหากลุ่ม'
+          error: 'กรุณาระบุ Telegram Bot Token ที่ถูกต้องก่อนค้นหากลุ่ม'
         });
       }
 
-      const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/getUpdates?limit=50`, {
-        signal: AbortSignal.timeout(6000)
-      });
+      const tgRes = await fetch(
+        `https://api.telegram.org/bot${encodeURIComponent(activeToken)}/getUpdates?limit=50`,
+        { signal: AbortSignal.timeout(6000) }
+      );
       const tgData = await tgRes.json().catch(() => ({}));
 
       if (!tgRes.ok || !tgData.ok) {
         return res.status(tgRes.status || 400).json({
           success: false,
-          error: tgData.description || 'ไม่สามารถดึงข้อมูลจาก Telegram Bot API ได้ (ตรวจสอบ Bot Token)'
+          error: tgData.description || 'ไม่สามารถดึงข้อมูลจาก Telegram Bot API ได้'
         });
       }
 
@@ -441,7 +489,11 @@ export function createApiApp(): express.Express {
           const idStr = String(chat.id);
           chatsMap.set(idStr, {
             id: idStr,
-            title: chat.title || chat.username || [chat.first_name, chat.last_name].filter(Boolean).join(' ') || `Chat ${idStr}`,
+            title:
+              chat.title ||
+              chat.username ||
+              [chat.first_name, chat.last_name].filter(Boolean).join(' ') ||
+              `Chat ${idStr}`,
             type: chat.type || 'group'
           });
         }
@@ -451,42 +503,58 @@ export function createApiApp(): express.Express {
         success: true,
         groups: Array.from(chatsMap.values())
       });
-    } catch (error: any) {
-      return res.status(502).json({
-        success: false,
-        error: error.message || 'เกิดข้อผิดพลาดระหว่างเชื่อมต่อ Telegram API'
-      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'เชื่อมต่อ Telegram API ไม่สำเร็จ';
+      return res.status(502).json({ success: false, error: msg });
     }
   });
 
-  // API: Send Trading Signal to Telegram Group via Bot API
+  // API: Send Message to Telegram
   app.post('/api/telegram/send', async (req, res) => {
     try {
-      const { botToken, chatId, message, parseMode = 'HTML' } = req.body;
-      if (!message) {
+      const { botToken, chatId, message, parseMode = 'HTML' } = req.body || {};
+      if (typeof message !== 'string' || !message.trim()) {
         return res.status(400).json({ success: false, error: 'กรุณาระบุข้อความที่ต้องการส่ง' });
       }
       const result = await dispatchTelegramSend({ botToken, chatId, message, parseMode });
       return res.status(result.status).json(result.body);
-    } catch (error: any) {
-      console.error('Error sending Telegram message:', error);
-      return res.status(502).json({
-        success: false,
-        error: error.message || 'ไม่สามารถเชื่อมต่อ Telegram API ได้'
-      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'ไม่สามารถเชื่อมต่อ Telegram API ได้';
+      return res.status(502).json({ success: false, error: msg });
     }
   });
 
-  // API: 24/7 Server-Side Cron Scanner for cron-job.org (runs Layer 1 + Layer 2 + auto-dispatches Telegram Group)
+  // API: Unified ME GOLD 96.5% 1H Market Data (XAUUSD 1H >= 250 bars + USD/THB)
+  app.get('/api/market/megold', async (_req, res) => {
+    try {
+      const [market, usdThb] = await Promise.all([fetchXauUsd1HData(), fetchUsdThbRate()]);
+      return res.json({
+        success: true,
+        timeframe: '1H',
+        barsCount: market.candles.length,
+        quote: market.quote,
+        usdThb,
+        candles: market.candles,
+        fetchedAt: new Date().toISOString()
+      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'ดึงข้อมูลราคาตลาดไม่สำเร็จ';
+      return res.status(502).json({ success: false, error: msg });
+    }
+  });
+
+  // API: 24/7 Server-Side Cron Scanner for ME GOLD 96.5% (1H) + Morning Summary + 4H Cooldown
   app.all('/api/cron/scan', async (req, res) => {
     try {
       const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
       if (configuredCronSecret) {
         const providedSecret = String(
           req.query.secret ||
-          req.headers['x-cron-secret'] ||
-          (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : '') ||
-          ''
+            req.headers['x-cron-secret'] ||
+            (req.headers.authorization?.startsWith('Bearer ')
+              ? req.headers.authorization.slice(7)
+              : '') ||
+            ''
         ).trim();
         if (providedSecret !== configuredCronSecret) {
           return res.status(401).json({
@@ -496,268 +564,123 @@ export function createApiApp(): express.Express {
         }
       }
 
-      const tf = String(req.query.tf || req.query.timeframe || 'M5').toUpperCase();
-      const threshold = Math.max(50, Math.min(100, Number(req.query.threshold || 90)));
-      const sniperThreshold = Math.max(50, Math.min(100, Number(req.query.sniper || 85)));
-      const cooldownMinutes = Math.max(1, Number(req.query.cooldown || 30));
-      const symbol = String(req.query.symbol || 'XAUUSDc') === 'XAUUSD' ? 'XAUUSD' : 'XAUUSDc';
-      const lotSize = Number(req.query.lot || 0.01);
-      const slPips = Number(req.query.slPips || 30);
-      const tpPips = Number(req.query.tpPips || 75);
-      const slRiskPercent = Math.min(5, Math.max(0.5, Number(req.query.slRiskPercent || 3.5)));
-      const tpTargetPercent = Math.max(1, Number(req.query.tpTargetPercent || 9.8));
-      const priceOffset = Number(req.query.offset || 0);
-      const notifyMode = String(req.query.notify || 'telegram').toLowerCase(); // 'telegram' | 'all' | 'none'
-      const forceDispatch = req.query.force === '1' || req.query.force === 'true';
+      const settings = parseCronSettings(req.query as Record<string, unknown>);
+      const notifyMode = String(req.query.notify || 'telegram').toLowerCase();
+      const forceType = String(req.query.force || '').toUpperCase();
 
-      const market = await fetchXauUsdMarketData(tf);
-      if (market.candles.length < 30) {
-        return res.status(200).json({
-          success: true,
-          status: 'INSUFFICIENT_DATA',
-          timeframe: market.timeframe,
-          message: 'ข้อมูลแท่งเทียนยังไม่เพียงพอสำหรับคำนวณ',
-          checkedAt: new Date().toISOString()
-        });
-      }
-
-      const bid = Number((market.quote.bid + priceOffset).toFixed(3));
-      const ask = Number((market.quote.ask + priceOffset).toFixed(3));
-      const candles = priceOffset === 0
-        ? market.candles
-        : market.candles.map(c => ({
-            ...c,
-            open: Number((c.open + priceOffset).toFixed(3)),
-            high: Number((c.high + priceOffset).toFixed(3)),
-            low: Number((c.low + priceOffset).toFixed(3)),
-            close: Number((c.close + priceOffset).toFixed(3))
-          }));
-
-      const htfContext: HTFTrendContext = priceOffset === 0
-        ? market.htfContext
-        : {
-            ...market.htfContext,
-            m15Ema20: Number((market.htfContext.m15Ema20 + priceOffset).toFixed(3)),
-            m15Ema50: Number((market.htfContext.m15Ema50 + priceOffset).toFixed(3)),
-            h1Ema20: Number((market.htfContext.h1Ema20 + priceOffset).toFixed(3)),
-            h1Ema50: Number((market.htfContext.h1Ema50 + priceOffset).toFixed(3))
-          };
-
-      const indicators = computeAllIndicators(candles);
-      const confluence = evaluateConfluence(candles, indicators, threshold, {
-        bid,
-        ask,
-        slPips,
-        tpPips,
-        slRiskPercent,
-        tpTargetPercent,
-        htfContext,
-        spreadPips: market.quote.spreadPips,
-        sniperThreshold,
-        sniperFilterEnabled: true
+      const [market, usdThb] = await Promise.all([fetchXauUsd1HData(), fetchUsdThbRate()]);
+      const evaluation = evaluateMeGold1H({
+        candles: market.candles,
+        xauUsdPrice: market.quote.bid,
+        usdThbRate: usdThb.rate,
+        settings,
+        lastSignalAlertAt: cronState.lastSignalAlertAt
       });
 
-      const layer1Passed = confluence.meetsThreshold && confluence.direction !== 'NEUTRAL';
-      const layer2Passed = Boolean(confluence.layer2?.passed);
-      const now = Date.now();
-      const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
-      if (cronState.signalsSentDate !== todayKey) {
-        cronState.signalsSentDate = todayKey;
-        cronState.signalsSentToday = 0;
+      const { envBotToken, envChatId } = getEnvTelegramCredentials();
+      const canNotifyTelegram = notifyMode !== 'none' && Boolean(envBotToken && envChatId);
+
+      let morningReportResult: Record<string, unknown> = { skipped: true };
+      let signalResult: Record<string, unknown> = { skipped: true };
+      let status = 'SCANNING_1H';
+
+      // 1. Morning Summary Report once per day during 09:30 - 09:45 UTC+7
+      const shouldSendMorning =
+        (evaluation.isMorningReportWindow &&
+          cronState.lastMorningReportDate !== evaluation.thailandDateKey) ||
+        forceType === 'MORNING';
+
+      if (shouldSendMorning && evaluation.ready) {
+        if (canNotifyTelegram) {
+          const msg = formatTelegramMorningReport({ evaluation, settings });
+          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+          morningReportResult = tgRes.body;
+          if (tgRes.body.success) {
+            cronState.lastMorningReportDate = evaluation.thailandDateKey;
+            status = 'MORNING_REPORT_SENT';
+          }
+        } else {
+          morningReportResult = {
+            skipped: true,
+            reason: 'Telegram env credentials not configured'
+          };
+        }
       }
 
-      const latestCandleTime = candles[candles.length - 1].time;
+      // 2. 4-Layer Filter Signal Dispatch (with 4H Cooldown)
+      const effectiveSignal =
+        forceType === 'BUY' || forceType === 'SELL' ? forceType : evaluation.signal;
 
-      let status = 'WAITING_CONFLUENCE';
-      let reason = `Confluence ${confluence.totalScore}% (ต้อง > ${threshold}%)`;
-
-      if (layer1Passed && !layer2Passed) {
-        status = 'FILTERED_LAYER2';
-        reason = `ผ่านชั้นที่ 1 (${confluence.totalScore}%) แต่ถูกคัดกรองชั้นที่ 2 (Sniper ${confluence.layer2?.sniperScore ?? 0}%/${sniperThreshold}%): ${confluence.layer2?.rejectionReasons.join(', ') || 'ยังไม่คมพอ'}`;
-      } else if (layer1Passed && layer2Passed) {
-        const dir = confluence.direction as 'BUY' | 'SELL';
-
-        // Warm-instance anti-spam cooldown & wave lock
-        const cooldownMs = cooldownMinutes * 60_000;
-        const inCooldown = cronState.lastSignalAt > 0 && now - cronState.lastSignalAt < cooldownMs;
-        const inSameWave = cronState.lastDirection === dir && cronState.lastCandleTime === latestCandleTime;
-
-        // Cold-start transition guard: prevent repeating an old wave on Serverless cold start
-        let isStaleOngoingWave = false;
-        if (cronState.lastSignalAt === 0 && candles.length >= 60) {
-          const prev1Slice = candles.slice(0, -1);
-          const prev2Slice = candles.slice(0, -2);
-          const prev1Eval = evaluateConfluence(prev1Slice, computeAllIndicators(prev1Slice), threshold, {
-            bid: prev1Slice[prev1Slice.length - 1].close,
-            ask: prev1Slice[prev1Slice.length - 1].close + market.quote.spreadPips * 0.1,
-            slPips,
-            tpPips,
-            htfContext,
-            spreadPips: market.quote.spreadPips,
-            sniperThreshold,
-            sniperFilterEnabled: true
+      if (effectiveSignal !== 'NONE' && evaluation.ready) {
+        if (canNotifyTelegram) {
+          const msg = formatTelegramSignalMessage({
+            direction: effectiveSignal,
+            evaluation,
+            settings,
+            isManualTest: forceType === 'BUY' || forceType === 'SELL'
           });
-          const prev2Eval = evaluateConfluence(prev2Slice, computeAllIndicators(prev2Slice), threshold, {
-            bid: prev2Slice[prev2Slice.length - 1].close,
-            ask: prev2Slice[prev2Slice.length - 1].close + market.quote.spreadPips * 0.1,
-            slPips,
-            tpPips,
-            htfContext,
-            spreadPips: market.quote.spreadPips,
-            sniperThreshold,
-            sniperFilterEnabled: true
-          });
-          isStaleOngoingWave =
-            prev1Eval.meetsThreshold &&
-            Boolean(prev1Eval.layer2?.passed) &&
-            prev1Eval.direction === dir &&
-            prev2Eval.meetsThreshold &&
-            Boolean(prev2Eval.layer2?.passed) &&
-            prev2Eval.direction === dir;
-        }
-
-        if (!forceDispatch && (inCooldown || inSameWave || isStaleOngoingWave || cronState.signalsSentToday >= 8)) {
-          status = 'ANTI_SPAM_SKIPPED';
-          reason = inCooldown
-            ? `อยู่ในช่วง Cooldown (${Math.ceil((cooldownMs - (now - cronState.lastSignalAt)) / 60000)} นาทีที่เหลือ)`
-            : inSameWave || isStaleOngoingWave
-            ? `คลื่นสัญญาณ ${dir} นี้ถูกประมวลผล/แจ้งเตือนไปแล้ว (Same-Wave Lock)`
-            : 'ครบโควตาสัญญาณคุณภาพสูงสุดของวันนี้แล้ว (8/8)';
-        } else {
-          const { envBotToken, envChatId } = getEnvTelegramCredentials();
-          let telegramResult: any = { skipped: true };
-
-          if (notifyMode !== 'none' && envBotToken && envChatId) {
-            const tgMsg = formatTelegramSignalMessage(dir, confluence, 'EX-7829104', lotSize, symbol, htfContext);
-            const r = await dispatchTelegramSend({ message: tgMsg, parseMode: 'HTML' });
-            telegramResult = r.body;
+          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+          signalResult = tgRes.body;
+          if (tgRes.body.success && forceType !== 'BUY' && forceType !== 'SELL') {
+            cronState.lastSignalAlertAt = Date.now();
+            cronState.lastSignalDirection = effectiveSignal;
           }
-
-          cronState.lastSignalAt = now;
-          cronState.lastDirection = dir;
-          cronState.lastCandleTime = latestCandleTime;
-          cronState.signalsSentToday += 1;
-
-          status = 'SIGNAL_SENT';
-          reason = `ตรวจพบสัญญาณ ${dir} คุณภาพ ${confluence.layer2?.profitGrade} (${confluence.totalScore}% / Sniper ${confluence.layer2?.sniperScore}%)`;
-
-          return res.status(200).json({
-            success: true,
-            status,
-            reason,
-            timeframe: market.timeframe,
-            symbol,
-            source: market.quote.source,
-            price: { bid, ask, spreadPips: market.quote.spreadPips },
-            htfContext: { m15: htfContext.m15Trend, h1: htfContext.h1Trend },
-            signal: {
-              direction: dir,
-              confluenceScore: confluence.totalScore,
-              sniperScore: confluence.layer2?.sniperScore,
-              profitGrade: confluence.layer2?.profitGrade,
-              entry: confluence.suggestedEntry,
-              sl: confluence.suggestedSl,
-              tp: confluence.suggestedTp,
-              rrRatio: confluence.rrRatio
-            },
-            dispatch: { telegram: telegramResult },
-            checkedAt: new Date().toISOString()
-          });
         }
+        status = `SIGNAL_${effectiveSignal}`;
       }
 
       return res.status(200).json({
         success: true,
         status,
-        reason,
-        timeframe: market.timeframe,
-        symbol,
-        source: market.quote.source,
-        price: { bid, ask, spreadPips: market.quote.spreadPips },
-        htfContext: { m15: htfContext.m15Trend, h1: htfContext.h1Trend },
-        analysis: {
-          direction: confluence.direction,
-          confluenceScore: confluence.totalScore,
-          sniperScore: confluence.layer2?.sniperScore ?? 0,
-          profitGrade: confluence.layer2?.profitGrade ?? 'REJECTED',
-          suggestedEntry: confluence.suggestedEntry,
-          suggestedSl: confluence.suggestedSl,
-          suggestedTp: confluence.suggestedTp
+        strategy: 'ME_GOLD_965_1H_SCANNER',
+        timeframe: '1H',
+        barsCount: evaluation.barsCount,
+        thailandTime: `${evaluation.thailandDateKey} ${evaluation.thailandTimeText} UTC+7`,
+        prices: {
+          thaiGoldBaht: evaluation.thaiGoldPrice,
+          xauUsd: evaluation.xauUsdPrice,
+          usdThb: evaluation.usdThbRate,
+          multiplier: settings.multiplier
+        },
+        indicators: {
+          ema50: evaluation.ema50,
+          ema200: evaluation.ema200,
+          rsiPrev: evaluation.rsiPrev,
+          rsiCurr: evaluation.rsiCurr,
+          bbUpper: evaluation.bbUpper,
+          bbMiddle: evaluation.bbMiddle,
+          bbLower: evaluation.bbLower
+        },
+        filters: {
+          primeTime: evaluation.filters.primeTime.passed,
+          majorTrend: evaluation.filters.majorTrend.passed,
+          rsiHook: evaluation.filters.rsiHook.passed,
+          bbCooldown: evaluation.filters.bbCooldown.passed
+        },
+        signal: evaluation.signal,
+        dispatch: {
+          morningReport: morningReportResult,
+          signal: signalResult
         },
         checkedAt: new Date().toISOString()
       });
-    } catch (error: any) {
-      console.error('Error in /api/cron/scan:', error);
-      return res.status(502).json({
-        success: false,
-        error: error.message || 'Cron scan failed'
-      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Cron scan failed';
+      return res.status(502).json({ success: false, error: msg });
     }
   });
 
-  // API: Webhook receiver for Exness MT5 / MT4 EA Bridge
-  app.post('/api/webhook/trade', (req, res) => {
-    const payload = req.body;
-    const event: WebhookEvent = {
-      id: 'evt_' + Date.now(),
-      timestamp: new Date().toISOString(),
-      type: payload.type || 'SIGNAL_EXECUTE',
-      symbol: payload.symbol || 'XAUUSD',
-      price: payload.price,
-      data: payload
-    };
-    webhookEvents.unshift(event);
-    if (webhookEvents.length > 50) webhookEvents.pop();
-
-    return res.json({
-      status: 'received',
-      receivedAt: event.timestamp,
-      eventId: event.id
-    });
+  // API: Notification Log History
+  app.get('/api/telegram/history', (_req, res) => {
+    return res.json({ notifications: notificationLogs });
   });
 
-  // API: Get recent notification & webhook logs
-  app.get('/api/webhook/history', (_req, res) => {
-    return res.json({
-      notifications: notificationLogs,
-      webhooks: webhookEvents
-    });
-  });
-
-  // API: Live XAU/USD Tick
-  app.get('/api/market/tick', async (_req, res) => {
-    try {
-      const quote = await fetchLiveSpotQuote();
-      const htfContext = await fetchHtfTrendContext(quote.bid);
-      return res.json({ success: true, ...quote, htfContext });
-    } catch (error: any) {
-      return res.status(502).json({ success: false, error: error.message });
-    }
-  });
-
-  // API: Real Historical OHLCV Candles + Live Spot Quote for XAUUSD
-  app.get('/api/market/xauusd', async (req, res) => {
-    try {
-      const data = await fetchXauUsdMarketData(String(req.query.timeframe || 'M1'));
-      return res.json({
-        success: true,
-        ...data
-      });
-    } catch (error: any) {
-      console.error('Error fetching live XAUUSD market data:', error);
-      return res.status(502).json({
-        success: false,
-        error: error.message || 'Failed to fetch live XAUUSD market data'
-      });
-    }
-  });
-
-  // API: Health & Server status
+  // API: Health Check
   app.get('/api/health', (_req, res) => {
     return res.json({
       status: 'online',
-      broker: 'Exness',
-      instrument: 'XAUUSD',
+      strategy: 'ME GOLD 96.5% 1H Signal Scanner',
+      instrument: 'XAUUSD + USD/THB -> Thai Gold 96.5%',
       notifications: 'Telegram Only',
       time: new Date().toISOString()
     });
