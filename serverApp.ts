@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 import type { Candle, MeGoldSettings, UsdThbQuote, XauSpotQuote } from './src/types/trading.js';
 import type { LunaCandle, LunaTickerQuote } from './src/types/luna.js';
@@ -15,6 +16,67 @@ import { evaluateBitkubLuna4H, formatTelegramLunaMessage } from './src/utils/lun
 import cronLunaHandler from './api/cron-luna.js';
 
 dotenv.config();
+
+interface ProviderDiagnostic {
+  provider: string;
+  ok: boolean;
+  httpStatus?: number;
+  error?: string;
+  durationMs: number;
+}
+
+function sanitizeErrorMessage(err: unknown, fallback = 'Unknown server error'): string {
+  let raw = '';
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+    const causeText = cause?.code || cause?.message;
+    raw = causeText && !err.message.includes(causeText)
+      ? `${err.name}: ${err.message} (${causeText})`
+      : err.message || err.name;
+  } else if (typeof err === 'string') {
+    raw = err;
+  } else {
+    raw = fallback;
+  }
+  const cleaned = raw
+    .replace(/\/bot[0-9]+:[A-Za-z0-9_-]+/gi, '/bot[REDACTED]')
+    .replace(/bot[0-9]+:[A-Za-z0-9_-]+/gi, 'bot[REDACTED]')
+    .trim();
+  return cleaned || fallback;
+}
+
+function verifyCronSecret(req: express.Request): boolean {
+  const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
+  if (!configuredCronSecret) return true;
+
+  const bodySecret =
+    req.body && typeof req.body === 'object' && 'secret' in req.body
+      ? String((req.body as Record<string, unknown>).secret || '')
+      : '';
+  const authHeader = String(req.headers.authorization || '');
+  const bearerSecret = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+  const providedSecret = String(
+    req.query?.secret || req.headers['x-cron-secret'] || bearerSecret || bodySecret || ''
+  ).trim();
+
+  if (!providedSecret) return false;
+  const bufA = Buffer.from(providedSecret);
+  const bufB = Buffer.from(configuredCronSecret);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getMergedRequestParams(req: express.Request): Record<string, unknown> {
+  const bodyObj =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const queryObj =
+    req.query && typeof req.query === 'object'
+      ? (req.query as Record<string, unknown>)
+      : {};
+  return { ...bodyObj, ...queryObj };
+}
 
 const notificationLogs: Array<{
   id: string;
@@ -122,20 +184,31 @@ async function dispatchTelegramSend(params: {
   const safeParseMode = params.parseMode === 'Markdown' ? 'Markdown' : 'HTML';
   const safeMessage = String(params.message || '').slice(0, 4000);
 
-  const response = await fetch(
-    `https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendMessage`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: activeChatId,
-        text: safeMessage,
-        parse_mode: safeParseMode,
-        disable_web_page_preview: true
-      }),
-      signal: AbortSignal.timeout(7000)
-    }
-  );
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendMessage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: activeChatId,
+          text: safeMessage,
+          parse_mode: safeParseMode,
+          disable_web_page_preview: true
+        }),
+        signal: AbortSignal.timeout(7000)
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      status: 502,
+      body: {
+        success: false,
+        error: `เชื่อมต่อ Telegram API ไม่สำเร็จ: ${sanitizeErrorMessage(err, 'Network timeout')}`
+      }
+    };
+  }
 
   const data = await response.json().catch(() => ({}));
   const isSuccess = Boolean(response.ok && data?.ok);
@@ -173,84 +246,184 @@ async function dispatchTelegramSend(params: {
   };
 }
 
-// Fetch live USD/THB exchange rate with multi-provider fallbacks
-async function fetchUsdThbRate(): Promise<UsdThbQuote> {
+// Fetch live USD/THB exchange rate with multi-provider fallbacks + diagnostics
+async function fetchUsdThbRate(diagnostics?: ProviderDiagnostic[]): Promise<UsdThbQuote> {
   const now = Date.now();
   if (cachedUsdThb.updatedAt > 0 && now - cachedUsdThb.updatedAt < 55_000) {
+    diagnostics?.push({ provider: `USD/THB Cache (${cachedUsdThb.source})`, ok: true, durationMs: 0 });
     return cachedUsdThb;
   }
 
-  try {
-    const res = await fetch(
-      'https://query1.finance.yahoo.com/v8/finance/chart/THB=X?interval=5m&range=1d',
-      {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
+  // Provider 1: Yahoo Finance THB=X
+  {
+    const started = Date.now();
+    try {
+      const res = await fetch(
+        'https://query1.finance.yahoo.com/v8/finance/chart/THB=X?interval=5m&range=1d',
+        {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(4500)
+        }
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+        if (typeof price === 'number' && price > 20 && price < 60) {
+          cachedUsdThb = {
+            rate: Number(price.toFixed(4)),
+            source: 'Yahoo Finance FX (USD/THB)',
+            updatedAt: now
+          };
+          diagnostics?.push({
+            provider: 'Yahoo Finance FX (THB=X)',
+            ok: true,
+            httpStatus: res.status,
+            durationMs: Date.now() - started
+          });
+          return cachedUsdThb;
+        }
+        diagnostics?.push({
+          provider: 'Yahoo Finance FX (THB=X)',
+          ok: false,
+          httpStatus: res.status,
+          error: 'Invalid or out-of-range USD/THB price payload',
+          durationMs: Date.now() - started
+        });
+      } else {
+        diagnostics?.push({
+          provider: 'Yahoo Finance FX (THB=X)',
+          ok: false,
+          httpStatus: res.status,
+          error: `HTTP ${res.status}`,
+          durationMs: Date.now() - started
+        });
+      }
+    } catch (err: unknown) {
+      diagnostics?.push({
+        provider: 'Yahoo Finance FX (THB=X)',
+        ok: false,
+        error: sanitizeErrorMessage(err),
+        durationMs: Date.now() - started
+      });
+    }
+  }
+
+  // Provider 2: Open ExchangeRate API
+  {
+    const started = Date.now();
+    try {
+      const res = await fetch('https://open.er-api.com/v6/latest/USD', {
         signal: AbortSignal.timeout(4500)
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const rate = data?.rates?.THB;
+        if (typeof rate === 'number' && rate > 20 && rate < 60) {
+          cachedUsdThb = {
+            rate: Number(rate.toFixed(4)),
+            source: 'Open ER-API (USD/THB)',
+            updatedAt: now
+          };
+          diagnostics?.push({
+            provider: 'Open ExchangeRate API (open.er-api.com)',
+            ok: true,
+            httpStatus: res.status,
+            durationMs: Date.now() - started
+          });
+          return cachedUsdThb;
+        }
+        diagnostics?.push({
+          provider: 'Open ExchangeRate API (open.er-api.com)',
+          ok: false,
+          httpStatus: res.status,
+          error: 'Invalid or missing THB rate in response',
+          durationMs: Date.now() - started
+        });
+      } else {
+        diagnostics?.push({
+          provider: 'Open ExchangeRate API (open.er-api.com)',
+          ok: false,
+          httpStatus: res.status,
+          error: `HTTP ${res.status}`,
+          durationMs: Date.now() - started
+        });
       }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
-      if (typeof price === 'number' && price > 20 && price < 60) {
-        cachedUsdThb = {
-          rate: Number(price.toFixed(4)),
-          source: 'Yahoo Finance FX (USD/THB)',
-          updatedAt: now
-        };
-        return cachedUsdThb;
-      }
+    } catch (err: unknown) {
+      diagnostics?.push({
+        provider: 'Open ExchangeRate API (open.er-api.com)',
+        ok: false,
+        error: sanitizeErrorMessage(err),
+        durationMs: Date.now() - started
+      });
     }
-  } catch {
-    // Fallback below
   }
 
-  try {
-    const res = await fetch('https://open.er-api.com/v6/latest/USD', {
-      signal: AbortSignal.timeout(4500)
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const rate = data?.rates?.THB;
-      if (typeof rate === 'number' && rate > 20 && rate < 60) {
-        cachedUsdThb = {
-          rate: Number(rate.toFixed(4)),
-          source: 'Open ER-API (USD/THB)',
-          updatedAt: now
-        };
-        return cachedUsdThb;
+  // Provider 3: Frankfurter ECB
+  {
+    const started = Date.now();
+    try {
+      const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=THB', {
+        signal: AbortSignal.timeout(4500)
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const rate = data?.rates?.THB;
+        if (typeof rate === 'number' && rate > 20 && rate < 60) {
+          cachedUsdThb = {
+            rate: Number(rate.toFixed(4)),
+            source: 'Frankfurter ECB (USD/THB)',
+            updatedAt: now
+          };
+          diagnostics?.push({
+            provider: 'Frankfurter ECB FX',
+            ok: true,
+            httpStatus: res.status,
+            durationMs: Date.now() - started
+          });
+          return cachedUsdThb;
+        }
+        diagnostics?.push({
+          provider: 'Frankfurter ECB FX',
+          ok: false,
+          httpStatus: res.status,
+          error: 'Invalid or missing THB rate in response',
+          durationMs: Date.now() - started
+        });
+      } else {
+        diagnostics?.push({
+          provider: 'Frankfurter ECB FX',
+          ok: false,
+          httpStatus: res.status,
+          error: `HTTP ${res.status}`,
+          durationMs: Date.now() - started
+        });
       }
+    } catch (err: unknown) {
+      diagnostics?.push({
+        provider: 'Frankfurter ECB FX',
+        ok: false,
+        error: sanitizeErrorMessage(err),
+        durationMs: Date.now() - started
+      });
     }
-  } catch {
-    // Fallback below
   }
 
-  try {
-    const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=THB', {
-      signal: AbortSignal.timeout(4500)
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const rate = data?.rates?.THB;
-      if (typeof rate === 'number' && rate > 20 && rate < 60) {
-        cachedUsdThb = {
-          rate: Number(rate.toFixed(4)),
-          source: 'Frankfurter ECB (USD/THB)',
-          updatedAt: now
-        };
-        return cachedUsdThb;
-      }
-    }
-  } catch {
-    // Keep cached rate
-  }
-
+  diagnostics?.push({
+    provider: 'USD/THB Fallback Reference Rate',
+    ok: false,
+    error: `All live ExchangeRate providers failed; using fallback rate ${cachedUsdThb.rate}`,
+    durationMs: 0
+  });
   return cachedUsdThb;
 }
 
 async function fetchYahooFxSeries(
   interval: '1d' | '1h',
-  range: '2y' | '3mo'
+  range: '2y' | '3mo',
+  diagnostics?: ProviderDiagnostic[]
 ): Promise<Array<{ time: number; rate: number }>> {
+  const started = Date.now();
+  const label = `Yahoo Finance FX History (THB=X ${interval}/${range})`;
   try {
     const res = await fetch(
       `https://query1.finance.yahoo.com/v8/finance/chart/THB=X?interval=${interval}&range=${range}`,
@@ -259,8 +432,17 @@ async function fetchYahooFxSeries(
         signal: AbortSignal.timeout(5500)
       }
     );
-    if (!res.ok) return [];
-    const data = await res.json();
+    if (!res.ok) {
+      diagnostics?.push({
+        provider: label,
+        ok: false,
+        httpStatus: res.status,
+        error: `HTTP ${res.status}`,
+        durationMs: Date.now() - started
+      });
+      return [];
+    }
+    const data = await res.json().catch(() => null);
     const result = data?.chart?.result?.[0];
     const timestamps: number[] = result?.timestamp || [];
     const closes: Array<number | null> = result?.indicators?.quote?.[0]?.close || [];
@@ -271,13 +453,26 @@ async function fetchYahooFxSeries(
         points.push({ time: timestamps[i] * 1000, rate: Number(rate.toFixed(4)) });
       }
     }
+    diagnostics?.push({
+      provider: label,
+      ok: points.length > 0,
+      httpStatus: res.status,
+      error: points.length === 0 ? 'Empty FX series returned' : undefined,
+      durationMs: Date.now() - started
+    });
     return points;
-  } catch {
+  } catch (err: unknown) {
+    diagnostics?.push({
+      provider: label,
+      ok: false,
+      error: sanitizeErrorMessage(err),
+      durationMs: Date.now() - started
+    });
     return [];
   }
 }
 
-async function fetchUsdThbMacroHistories(): Promise<{
+async function fetchUsdThbMacroHistories(diagnostics?: ProviderDiagnostic[]): Promise<{
   fxDaily: Array<{ time: number; rate: number }>;
   fx4H: Array<{ time: number; rate: number }>;
 }> {
@@ -286,7 +481,7 @@ async function fetchUsdThbMacroHistories(): Promise<{
 
   if (cachedFxDailyHistory.length === 0 || now - cachedFxDailyAt > 30 * 60_000) {
     tasks.push(
-      fetchYahooFxSeries('1d', '2y').then(pts => {
+      fetchYahooFxSeries('1d', '2y', diagnostics).then(pts => {
         if (pts.length > 0) {
           cachedFxDailyHistory = pts;
           cachedFxDailyAt = now;
@@ -297,7 +492,7 @@ async function fetchUsdThbMacroHistories(): Promise<{
 
   if (cachedFx4HHistory.length === 0 || now - cachedFx4HAt > 10 * 60_000) {
     tasks.push(
-      fetchYahooFxSeries('1h', '3mo').then(pts => {
+      fetchYahooFxSeries('1h', '3mo', diagnostics).then(pts => {
         if (pts.length > 0) {
           cachedFx4HHistory = pts;
           cachedFx4HAt = now;
@@ -307,7 +502,7 @@ async function fetchUsdThbMacroHistories(): Promise<{
   }
 
   if (tasks.length > 0) {
-    await Promise.all(tasks);
+    await Promise.allSettled(tasks);
   }
 
   return {
@@ -342,91 +537,189 @@ function alignUsdThbToCandles(
   });
 }
 
-// Fetch live XAU/USD spot quote (Swissquote -> Binance PAXG -> Yahoo GC=F)
-async function fetchLiveSpotQuote(): Promise<XauSpotQuote> {
-  try {
-    const res = await fetch(
-      'https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD',
-      { signal: AbortSignal.timeout(4000) }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        for (const serverEntry of data) {
-          const profiles = serverEntry?.spreadProfilePrices;
-          if (Array.isArray(profiles) && profiles.length > 0) {
-            const elite =
-              profiles.find((p: { spreadProfile?: string }) => p.spreadProfile === 'elite') ||
-              profiles.find((p: { spreadProfile?: string }) => p.spreadProfile === 'prime') ||
-              profiles[0];
-            if (elite && typeof elite.bid === 'number' && typeof elite.ask === 'number') {
-              const bid = Number(elite.bid.toFixed(2));
-              const ask = Number(elite.ask.toFixed(2));
-              return {
-                bid,
-                ask,
-                price: bid,
-                change1h: 0,
-                change1hPct: 0,
-                source: 'Swissquote Live Spot XAU/USD',
-                timestamp: serverEntry.ts || Date.now()
-              };
+// Fetch live XAU/USD spot quote (Swissquote -> Binance PAXG -> Yahoo GC=F) with full try-catch & diagnostics
+async function fetchLiveSpotQuote(diagnostics?: ProviderDiagnostic[]): Promise<XauSpotQuote> {
+  // Provider 1: Swissquote Live Spot XAU/USD
+  {
+    const started = Date.now();
+    try {
+      const res = await fetch(
+        'https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD',
+        { signal: AbortSignal.timeout(4000) }
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data) && data.length > 0) {
+          for (const serverEntry of data) {
+            const profiles = serverEntry?.spreadProfilePrices;
+            if (Array.isArray(profiles) && profiles.length > 0) {
+              const elite =
+                profiles.find((p: { spreadProfile?: string }) => p.spreadProfile === 'elite') ||
+                profiles.find((p: { spreadProfile?: string }) => p.spreadProfile === 'prime') ||
+                profiles[0];
+              if (elite && typeof elite.bid === 'number' && typeof elite.ask === 'number') {
+                const bid = Number(elite.bid.toFixed(2));
+                const ask = Number(elite.ask.toFixed(2));
+                diagnostics?.push({
+                  provider: 'Swissquote Live Spot XAU/USD',
+                  ok: true,
+                  httpStatus: res.status,
+                  durationMs: Date.now() - started
+                });
+                return {
+                  bid,
+                  ask,
+                  price: bid,
+                  change1h: 0,
+                  change1hPct: 0,
+                  source: 'Swissquote Live Spot XAU/USD',
+                  timestamp: serverEntry.ts || Date.now()
+                };
+              }
             }
           }
         }
+        diagnostics?.push({
+          provider: 'Swissquote Live Spot XAU/USD',
+          ok: false,
+          httpStatus: res.status,
+          error: 'Invalid or empty XAU/USD quote payload',
+          durationMs: Date.now() - started
+        });
+      } else {
+        diagnostics?.push({
+          provider: 'Swissquote Live Spot XAU/USD',
+          ok: false,
+          httpStatus: res.status,
+          error: `HTTP ${res.status}`,
+          durationMs: Date.now() - started
+        });
       }
+    } catch (err: unknown) {
+      diagnostics?.push({
+        provider: 'Swissquote Live Spot XAU/USD',
+        ok: false,
+        error: sanitizeErrorMessage(err),
+        durationMs: Date.now() - started
+      });
     }
-  } catch {
-    // Fallback below
   }
 
-  try {
-    const res = await fetch('https://api.binance.com/api/v3/ticker/bookTicker?symbol=PAXGUSDT', {
-      signal: AbortSignal.timeout(4000)
-    });
-    if (res.ok) {
-      const d = await res.json();
-      const bid = Number(parseFloat(d.bidPrice).toFixed(2));
-      const ask = Number(parseFloat(d.askPrice).toFixed(2));
-      return {
-        bid,
-        ask,
-        price: bid,
-        change1h: 0,
-        change1hPct: 0,
-        source: 'Binance Gold Spot (PAXG/USDT)',
-        timestamp: Date.now()
-      };
+  // Provider 2: Binance PAXG/USDT
+  {
+    const started = Date.now();
+    try {
+      const res = await fetch('https://api.binance.com/api/v3/ticker/bookTicker?symbol=PAXGUSDT', {
+        signal: AbortSignal.timeout(4000)
+      });
+      if (res.ok) {
+        const d = await res.json().catch(() => null);
+        const bid = Number(parseFloat(String(d?.bidPrice)).toFixed(2));
+        const ask = Number(parseFloat(String(d?.askPrice)).toFixed(2));
+        if (Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0) {
+          diagnostics?.push({
+            provider: 'Binance PAXG/USDT Spot',
+            ok: true,
+            httpStatus: res.status,
+            durationMs: Date.now() - started
+          });
+          return {
+            bid,
+            ask,
+            price: bid,
+            change1h: 0,
+            change1hPct: 0,
+            source: 'Binance Gold Spot (PAXG/USDT)',
+            timestamp: Date.now()
+          };
+        }
+        diagnostics?.push({
+          provider: 'Binance PAXG/USDT Spot',
+          ok: false,
+          httpStatus: res.status,
+          error: 'Invalid PAXG/USDT bid/ask payload',
+          durationMs: Date.now() - started
+        });
+      } else {
+        diagnostics?.push({
+          provider: 'Binance PAXG/USDT Spot',
+          ok: false,
+          httpStatus: res.status,
+          error: `HTTP ${res.status}`,
+          durationMs: Date.now() - started
+        });
+      }
+    } catch (err: unknown) {
+      diagnostics?.push({
+        provider: 'Binance PAXG/USDT Spot',
+        ok: false,
+        error: sanitizeErrorMessage(err),
+        durationMs: Date.now() - started
+      });
     }
-  } catch {
-    // Fallback below
   }
 
-  const yRes = await fetch(
-    'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1d&range=5d',
-    {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(4500)
+  // Provider 3: Yahoo Finance COMEX Gold Futures (GC=F)
+  {
+    const started = Date.now();
+    try {
+      const yRes = await fetch(
+        'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1d&range=5d',
+        {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(4500)
+        }
+      );
+      if (yRes.ok) {
+        const yData = await yRes.json().catch(() => null);
+        const meta = yData?.chart?.result?.[0]?.meta;
+        if (typeof meta?.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice)) {
+          const bid = Number(meta.regularMarketPrice.toFixed(2));
+          diagnostics?.push({
+            provider: 'Yahoo Finance Gold (GC=F Spot)',
+            ok: true,
+            httpStatus: yRes.status,
+            durationMs: Date.now() - started
+          });
+          return {
+            bid,
+            ask: Number((bid + 0.3).toFixed(2)),
+            price: bid,
+            change1h: 0,
+            change1hPct: 0,
+            source: 'COMEX Gold Futures (GC=F)',
+            timestamp: Date.now()
+          };
+        }
+        diagnostics?.push({
+          provider: 'Yahoo Finance Gold (GC=F Spot)',
+          ok: false,
+          httpStatus: yRes.status,
+          error: 'Missing regularMarketPrice in Yahoo GC=F response',
+          durationMs: Date.now() - started
+        });
+      } else {
+        diagnostics?.push({
+          provider: 'Yahoo Finance Gold (GC=F Spot)',
+          ok: false,
+          httpStatus: yRes.status,
+          error: `HTTP ${yRes.status}`,
+          durationMs: Date.now() - started
+        });
+      }
+    } catch (err: unknown) {
+      diagnostics?.push({
+        provider: 'Yahoo Finance Gold (GC=F Spot)',
+        ok: false,
+        error: sanitizeErrorMessage(err),
+        durationMs: Date.now() - started
+      });
     }
+  }
+
+  throw new Error(
+    'ไม่สามารถดึงราคา XAUUSD แบบ Real-time ได้จากทุกแหล่งข้อมูล (Swissquote / Binance / Yahoo Finance)'
   );
-  if (yRes.ok) {
-    const yData = await yRes.json();
-    const meta = yData?.chart?.result?.[0]?.meta;
-    if (typeof meta?.regularMarketPrice === 'number') {
-      const bid = Number(meta.regularMarketPrice.toFixed(2));
-      return {
-        bid,
-        ask: Number((bid + 0.3).toFixed(2)),
-        price: bid,
-        change1h: 0,
-        change1hPct: 0,
-        source: 'COMEX Gold Futures (GC=F)',
-        timestamp: Date.now()
-      };
-    }
-  }
-
-  throw new Error('ไม่สามารถดึงราคา XAUUSD แบบ Real-time ได้ในขณะนี้');
 }
 
 function normalizeBinanceKlines(rawKlines: Array<Array<string | number>>, liveSpot: number): Candle[] {
@@ -457,8 +750,11 @@ async function fetchYahooGoldFallback(
   interval: '1h' | '1d',
   range: '3mo' | '2y',
   liveSpot: number,
-  aggregateTo4H: boolean
+  aggregateTo4H: boolean,
+  diagnostics?: ProviderDiagnostic[]
 ): Promise<Candle[]> {
+  const started = Date.now();
+  const label = `Yahoo Finance Gold History (GC=F ${aggregateTo4H ? '4H' : '1D'})`;
   try {
     const yRes = await fetch(
       `https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=${interval}&range=${range}`,
@@ -467,8 +763,17 @@ async function fetchYahooGoldFallback(
         signal: AbortSignal.timeout(6000)
       }
     );
-    if (!yRes.ok) return [];
-    const yData = await yRes.json();
+    if (!yRes.ok) {
+      diagnostics?.push({
+        provider: label,
+        ok: false,
+        httpStatus: yRes.status,
+        error: `HTTP ${yRes.status}`,
+        durationMs: Date.now() - started
+      });
+      return [];
+    }
+    const yData = await yRes.json().catch(() => null);
     const result = yData?.chart?.result?.[0];
     const timestamps: number[] = result?.timestamp || [];
     const q = result?.indicators?.quote?.[0] || {};
@@ -485,7 +790,16 @@ async function fetchYahooGoldFallback(
         });
       }
     }
-    if (rawList.length === 0) return [];
+    if (rawList.length === 0) {
+      diagnostics?.push({
+        provider: label,
+        ok: false,
+        httpStatus: yRes.status,
+        error: 'Empty GC=F candle series returned',
+        durationMs: Date.now() - started
+      });
+      return [];
+    }
 
     let grouped = rawList;
     if (aggregateTo4H) {
@@ -508,6 +822,12 @@ async function fetchYahooGoldFallback(
 
     const sliced = grouped.slice(-300);
     const basisDelta = liveSpot - sliced[sliced.length - 1].close;
+    diagnostics?.push({
+      provider: label,
+      ok: true,
+      httpStatus: yRes.status,
+      durationMs: Date.now() - started
+    });
     return sliced.map((c, idx, arr) => {
       const open = Number((c.open + basisDelta).toFixed(2));
       const high = Number((c.high + basisDelta).toFixed(2));
@@ -522,62 +842,123 @@ async function fetchYahooGoldFallback(
         volume: c.volume
       };
     });
-  } catch {
+  } catch (err: unknown) {
+    diagnostics?.push({
+      provider: label,
+      ok: false,
+      error: sanitizeErrorMessage(err),
+      durationMs: Date.now() - started
+    });
     return [];
   }
 }
 
 // Fetch 4H (300 bars) and 1D (300 bars) XAUUSD candles aligned to live spot
-async function fetchXauUsdMacroData(): Promise<{
+async function fetchXauUsdMacroData(diagnostics?: ProviderDiagnostic[]): Promise<{
   quote: XauSpotQuote;
   candles4H: Candle[];
   candles1D: Candle[];
 }> {
-  const [quote, res4H, res1D] = await Promise.all([
-    fetchLiveSpotQuote(),
+  const t4hStart = Date.now();
+  const t1dStart = Date.now();
+
+  const [quote, binance4HResult, binance1DResult] = await Promise.all([
+    fetchLiveSpotQuote(diagnostics),
     fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=4h&limit=300', {
       signal: AbortSignal.timeout(5500)
-    }).catch(() => null),
+    })
+      .then(async res => ({ res, err: null as unknown }))
+      .catch(err => ({ res: null as Response | null, err })),
     fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1d&limit=300', {
       signal: AbortSignal.timeout(5500)
-    }).catch(() => null)
+    })
+      .then(async res => ({ res, err: null as unknown }))
+      .catch(err => ({ res: null as Response | null, err }))
   ]);
 
   let candles4H: Candle[] = [];
   let candles1D: Candle[] = [];
 
-  if (res4H && res4H.ok) {
-    const raw4H = await res4H.json();
+  if (binance4HResult.res && binance4HResult.res.ok) {
+    const raw4H = await binance4HResult.res.json().catch(() => null);
     if (Array.isArray(raw4H) && raw4H.length >= 220) {
       candles4H = normalizeBinanceKlines(raw4H, quote.bid);
+      diagnostics?.push({
+        provider: 'Binance PAXG/USDT 4H Klines',
+        ok: true,
+        httpStatus: binance4HResult.res.status,
+        durationMs: Date.now() - t4hStart
+      });
+    } else {
+      diagnostics?.push({
+        provider: 'Binance PAXG/USDT 4H Klines',
+        ok: false,
+        httpStatus: binance4HResult.res.status,
+        error: 'Invalid JSON or insufficient 4H bars',
+        durationMs: Date.now() - t4hStart
+      });
     }
+  } else {
+    diagnostics?.push({
+      provider: 'Binance PAXG/USDT 4H Klines',
+      ok: false,
+      httpStatus: binance4HResult.res?.status,
+      error: binance4HResult.err
+        ? sanitizeErrorMessage(binance4HResult.err)
+        : `HTTP ${binance4HResult.res?.status ?? 'ERR'}`,
+      durationMs: Date.now() - t4hStart
+    });
   }
 
-  if (res1D && res1D.ok) {
-    const raw1D = await res1D.json();
+  if (binance1DResult.res && binance1DResult.res.ok) {
+    const raw1D = await binance1DResult.res.json().catch(() => null);
     if (Array.isArray(raw1D) && raw1D.length >= 220) {
       candles1D = normalizeBinanceKlines(raw1D, quote.bid);
+      diagnostics?.push({
+        provider: 'Binance PAXG/USDT 1D Klines',
+        ok: true,
+        httpStatus: binance1DResult.res.status,
+        durationMs: Date.now() - t1dStart
+      });
+    } else {
+      diagnostics?.push({
+        provider: 'Binance PAXG/USDT 1D Klines',
+        ok: false,
+        httpStatus: binance1DResult.res.status,
+        error: 'Invalid JSON or insufficient 1D bars',
+        durationMs: Date.now() - t1dStart
+      });
     }
+  } else {
+    diagnostics?.push({
+      provider: 'Binance PAXG/USDT 1D Klines',
+      ok: false,
+      httpStatus: binance1DResult.res?.status,
+      error: binance1DResult.err
+        ? sanitizeErrorMessage(binance1DResult.err)
+        : `HTTP ${binance1DResult.res?.status ?? 'ERR'}`,
+      durationMs: Date.now() - t1dStart
+    });
   }
 
   // Fallback to Yahoo GC=F if either timeframe had insufficient bars
   const fallbacks: Array<Promise<void>> = [];
   if (candles4H.length < 220) {
     fallbacks.push(
-      fetchYahooGoldFallback('1h', '3mo', quote.bid, true).then(bars => {
+      fetchYahooGoldFallback('1h', '3mo', quote.bid, true, diagnostics).then(bars => {
         if (bars.length > candles4H.length) candles4H = bars;
       })
     );
   }
   if (candles1D.length < 220) {
     fallbacks.push(
-      fetchYahooGoldFallback('1d', '2y', quote.bid, false).then(bars => {
+      fetchYahooGoldFallback('1d', '2y', quote.bid, false, diagnostics).then(bars => {
         if (bars.length > candles1D.length) candles1D = bars;
       })
     );
   }
   if (fallbacks.length > 0) {
-    await Promise.all(fallbacks);
+    await Promise.allSettled(fallbacks);
   }
 
   if (candles4H.length >= 2) {
@@ -605,13 +986,14 @@ function parseCronSettings(query: Record<string, unknown>): MeGoldSettings {
   };
 }
 
-// Fetch live Bitkub LUNA_THB 4H (resolution=240, >= 250 bars) + live ticker server-side (zero CORS issues)
-async function fetchBitkubLuna4HData(): Promise<{
+// Fetch live Bitkub LUNA_THB 4H (resolution=240, >= 250 bars) + live ticker server-side with diagnostics
+async function fetchBitkubLuna4HData(diagnostics?: ProviderDiagnostic[]): Promise<{
   candles: LunaCandle[];
   ticker: LunaTickerQuote;
 }> {
   const nowMs = Date.now();
   if (cachedLunaPayload && nowMs - cachedLunaPayload.fetchedAt < 15_000) {
+    diagnostics?.push({ provider: 'Bitkub LUNA_THB Cache (15s)', ok: true, durationMs: 0 });
     return {
       candles: cachedLunaPayload.candles,
       ticker: cachedLunaPayload.ticker
@@ -624,22 +1006,48 @@ async function fetchBitkubLuna4HData(): Promise<{
   const historyUrl = `https://api.bitkub.com/tradingview/history?symbol=LUNA_THB&resolution=240&from=${fromSec}&to=${nowSec}`;
   const tickerUrl = 'https://api.bitkub.com/api/v3/market/ticker';
 
-  const [histRes, tickerRes] = await Promise.all([
+  const histStart = Date.now();
+  const tickerStart = Date.now();
+
+  const [histFetch, tickerFetch] = await Promise.all([
     fetch(historyUrl, {
       headers: { Accept: 'application/json', 'User-Agent': 'MEGoldLunaScanner/1.0' },
       signal: AbortSignal.timeout(7000)
-    }),
+    })
+      .then(res => ({ res, err: null as unknown }))
+      .catch(err => ({ res: null as Response | null, err })),
     fetch(tickerUrl, {
       headers: { Accept: 'application/json', 'User-Agent': 'MEGoldLunaScanner/1.0' },
       signal: AbortSignal.timeout(5000)
-    }).catch(() => null)
+    })
+      .then(res => ({ res, err: null as unknown }))
+      .catch(err => ({ res: null as Response | null, err }))
   ]);
 
-  if (!histRes.ok) {
-    throw new Error(`Bitkub API ตอบกลับสถานะ HTTP ${histRes.status}`);
+  if (!histFetch.res) {
+    const errMsg = sanitizeErrorMessage(histFetch.err, 'ไม่สามารถเชื่อมต่อ Bitkub History API ได้');
+    diagnostics?.push({
+      provider: 'Bitkub TradingView History (LUNA_THB 4H)',
+      ok: false,
+      error: errMsg,
+      durationMs: Date.now() - histStart
+    });
+    throw new Error(`เชื่อมต่อ Bitkub API ไม่สำเร็จ: ${errMsg}`);
   }
 
-  const histData = (await histRes.json()) as {
+  if (!histFetch.res.ok) {
+    const errMsg = `Bitkub API ตอบกลับสถานะ HTTP ${histFetch.res.status}`;
+    diagnostics?.push({
+      provider: 'Bitkub TradingView History (LUNA_THB 4H)',
+      ok: false,
+      httpStatus: histFetch.res.status,
+      error: errMsg,
+      durationMs: Date.now() - histStart
+    });
+    throw new Error(errMsg);
+  }
+
+  const histData = (await histFetch.res.json().catch(() => null)) as {
     s?: string;
     t?: number[];
     o?: number[];
@@ -647,16 +1055,32 @@ async function fetchBitkubLuna4HData(): Promise<{
     l?: number[];
     c?: number[];
     v?: number[];
-  };
+  } | null;
 
   if (
-    histData?.s !== 'ok' ||
+    !histData ||
+    histData.s !== 'ok' ||
     !Array.isArray(histData.t) ||
     !Array.isArray(histData.c) ||
     histData.c.length === 0
   ) {
-    throw new Error('ไม่สามารถดึงข้อมูลแท่งเทียน 4H ของ LUNA_THB จาก Bitkub ได้');
+    const errMsg = 'Bitkub API ส่งข้อมูลแท่งเทียน 4H ของ LUNA_THB ไม่สมบูรณ์หรือว่างเปล่า';
+    diagnostics?.push({
+      provider: 'Bitkub TradingView History (LUNA_THB 4H)',
+      ok: false,
+      httpStatus: histFetch.res.status,
+      error: errMsg,
+      durationMs: Date.now() - histStart
+    });
+    throw new Error(errMsg);
   }
+
+  diagnostics?.push({
+    provider: 'Bitkub TradingView History (LUNA_THB 4H)',
+    ok: true,
+    httpStatus: histFetch.res.status,
+    durationMs: Date.now() - histStart
+  });
 
   const len = Math.min(
     histData.t.length,
@@ -713,8 +1137,8 @@ async function fetchBitkubLuna4HData(): Promise<{
     updatedAt: nowMs
   };
 
-  if (tickerRes && tickerRes.ok) {
-    const tickerList = await tickerRes.json().catch(() => null);
+  if (tickerFetch.res && tickerFetch.res.ok) {
+    const tickerList = await tickerFetch.res.json().catch(() => null);
     if (Array.isArray(tickerList)) {
       const lunaRow = tickerList.find(
         (item: { symbol?: string }) => String(item?.symbol || '').toUpperCase() === 'LUNA_THB'
@@ -735,9 +1159,25 @@ async function fetchBitkubLuna4HData(): Promise<{
             source: 'Bitkub Live Market API (LUNA_THB)',
             updatedAt: nowMs
           };
+          diagnostics?.push({
+            provider: 'Bitkub Market Ticker (LUNA_THB)',
+            ok: true,
+            httpStatus: tickerFetch.res.status,
+            durationMs: Date.now() - tickerStart
+          });
         }
       }
     }
+  } else {
+    diagnostics?.push({
+      provider: 'Bitkub Market Ticker (LUNA_THB)',
+      ok: false,
+      httpStatus: tickerFetch.res?.status,
+      error: tickerFetch.err
+        ? sanitizeErrorMessage(tickerFetch.err)
+        : `HTTP ${tickerFetch.res?.status ?? 'ERR'}`,
+      durationMs: Date.now() - tickerStart
+    });
   }
 
   cachedLunaPayload = {
@@ -897,30 +1337,59 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // API: Server-Side Cron Scanner for Bitkub LUNA_THB 4H (24/7 Crypto)
+  // API: Server-Side Cron Scanner for Bitkub LUNA_THB 4H (24/7 Crypto, GET/POST)
   app.all('/api/cron/luna', async (req, res) => {
+    const diagnostics: ProviderDiagnostic[] = [];
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+
     try {
-      const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
-      if (configuredCronSecret) {
-        const providedSecret = String(
-          req.query.secret ||
-            req.headers['x-cron-secret'] ||
-            (req.headers.authorization?.startsWith('Bearer ')
-              ? req.headers.authorization.slice(7)
-              : '') ||
-            ''
-        ).trim();
-        if (providedSecret !== configuredCronSecret) {
-          return res.status(401).json({
-            success: false,
-            error: 'Unauthorized cron request: invalid secret'
-          });
-        }
+      if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'HEAD') {
+        return res.status(405).json({
+          success: false,
+          status: 'METHOD_NOT_ALLOWED',
+          endpoint: req.path,
+          method: req.method,
+          error: 'รองรับเฉพาะเมธอด GET, POST และ HEAD เท่านั้น',
+          checkedAt: new Date().toISOString()
+        });
       }
 
-      const forceType = String(req.query.force || '').toUpperCase();
-      const notifyMode = String(req.query.notify || 'telegram').toLowerCase();
-      const { candles, ticker } = await fetchBitkubLuna4HData();
+      if (!verifyCronSecret(req)) {
+        return res.status(401).json({
+          success: false,
+          status: 'UNAUTHORIZED',
+          endpoint: req.path,
+          error: 'Unauthorized cron request: invalid secret',
+          checkedAt: new Date().toISOString()
+        });
+      }
+
+      if (req.method === 'HEAD') {
+        return res.status(200).end();
+      }
+
+      const params = getMergedRequestParams(req);
+      const forceType = String(params.force || '').toUpperCase();
+      const notifyMode = String(params.notify || 'telegram').toLowerCase();
+
+      let candles: LunaCandle[];
+      let ticker: LunaTickerQuote;
+      try {
+        const fetched = await fetchBitkubLuna4HData(diagnostics);
+        candles = fetched.candles;
+        ticker = fetched.ticker;
+      } catch (fetchErr: unknown) {
+        return res.status(502).json({
+          success: false,
+          status: 'EXTERNAL_API_ERROR',
+          stage: 'BITKUB_API_FETCH',
+          endpoint: req.path,
+          method: req.method,
+          error: sanitizeErrorMessage(fetchErr, 'ดึงข้อมูลจาก Bitkub API ไม่สำเร็จ'),
+          providers: diagnostics,
+          checkedAt: new Date().toISOString()
+        });
+      }
 
       const evaluation = evaluateBitkubLuna4H({
         candles,
@@ -948,14 +1417,21 @@ export function createApiApp(): express.Express {
 
       if (shouldSend) {
         if (canNotifyTelegram) {
-          const msg = formatTelegramLunaMessage({
-            evaluation,
-            isManualTest: forceType === 'BUY'
-          });
-          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
-          dispatchResult = tgRes.body;
-          if (tgRes.body.success && forceType !== 'BUY') {
-            cronState.lastLunaBuyAlertAt = Date.now();
+          try {
+            const msg = formatTelegramLunaMessage({
+              evaluation,
+              isManualTest: forceType === 'BUY'
+            });
+            const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+            dispatchResult = tgRes.body;
+            if (tgRes.body.success && forceType !== 'BUY') {
+              cronState.lastLunaBuyAlertAt = Date.now();
+            }
+          } catch (tgErr: unknown) {
+            dispatchResult = {
+              success: false,
+              error: sanitizeErrorMessage(tgErr, 'ส่งข้อความ Telegram ไม่สำเร็จ')
+            };
           }
         } else {
           dispatchResult = {
@@ -967,6 +1443,8 @@ export function createApiApp(): express.Express {
 
       return res.status(200).json({
         success: true,
+        endpoint: req.path,
+        method: req.method,
         exchange: 'Bitkub',
         symbol: 'LUNA_THB',
         timeframe: '4H',
@@ -997,47 +1475,91 @@ export function createApiApp(): express.Express {
         cooldownActive: evaluation.cooldownActive,
         cooldownRemainingMs: evaluation.cooldownRemainingMs,
         dispatch: dispatchResult,
+        providers: diagnostics,
         checkedAt: new Date().toISOString()
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Bitkub LUNA cron scan failed';
-      return res.status(502).json({ success: false, error: msg });
+      return res.status(502).json({
+        success: false,
+        status: 'CRON_LUNA_ERROR',
+        endpoint: req.path,
+        method: req.method,
+        error: sanitizeErrorMessage(error, 'Bitkub LUNA cron scan failed'),
+        providers: diagnostics,
+        checkedAt: new Date().toISOString()
+      });
     }
   });
 
   // API: Vercel-compatible standalone LUNA/THB 4H Cron endpoint (/api/cron-luna & ?test=1)
-  app.all('/api/cron-luna', (req, res) => {
-    void cronLunaHandler(req, res);
+  app.all('/api/cron-luna', async (req, res) => {
+    try {
+      await cronLunaHandler(req, res);
+    } catch (error: unknown) {
+      if (!res.headersSent) {
+        return res.status(502).json({
+          success: false,
+          status: 'CRON_LUNA_ERROR',
+          endpoint: req.path,
+          method: req.method,
+          error: sanitizeErrorMessage(error, 'Cron LUNA handler failed'),
+          checkedAt: new Date().toISOString()
+        });
+      }
+    }
   });
 
-  // API: Server-Side Cron Scanner for ME GOLD 99.99% Macro Trend (4H & 1D) + Weekend Filter + 24H Cooldown
-  app.all('/api/cron/scan', async (req, res) => {
+  // Shared hardened Cron/Browser Scanner handler for BOTH /api/cron/scan and /api/scan (GET & POST)
+  const handleMeGoldCronScan = async (req: express.Request, res: express.Response) => {
+    const diagnostics: ProviderDiagnostic[] = [];
+    const warnings: string[] = [];
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+
     try {
-      const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
-      if (configuredCronSecret) {
-        const providedSecret = String(
-          req.query.secret ||
-            req.headers['x-cron-secret'] ||
-            (req.headers.authorization?.startsWith('Bearer ')
-              ? req.headers.authorization.slice(7)
-              : '') ||
-            ''
-        ).trim();
-        if (providedSecret !== configuredCronSecret) {
-          return res.status(401).json({
-            success: false,
-            error: 'Unauthorized cron request: invalid secret'
-          });
-        }
+      if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'HEAD') {
+        return res.status(405).json({
+          success: false,
+          status: 'METHOD_NOT_ALLOWED',
+          endpoint: req.path,
+          method: req.method,
+          error: 'รองรับเฉพาะเมธอด GET, POST และ HEAD เท่านั้น',
+          checkedAt: new Date().toISOString()
+        });
       }
 
-      const thNow = getThailandTimeInfo();
-      const forceType = String(req.query.force || '').toUpperCase();
+      if (!verifyCronSecret(req)) {
+        return res.status(401).json({
+          success: false,
+          status: 'UNAUTHORIZED',
+          endpoint: req.path,
+          method: req.method,
+          error: 'Unauthorized cron request: invalid secret',
+          checkedAt: new Date().toISOString()
+        });
+      }
 
-      // Weekend Filter (Asia/Bangkok): Skip Sat all day, Sun all day, Mon before 09:30
-      if (thNow.isWeekendClosed && forceType !== 'TEST') {
+      if (req.method === 'HEAD') {
+        return res.status(200).end();
+      }
+
+      const params = getMergedRequestParams(req);
+      const thNow = getThailandTimeInfo();
+      const forceType = String(params.force || '').toUpperCase();
+      const testParam = String(params.test ?? '').toLowerCase();
+      const bypassWeekend =
+        forceType === 'TEST' ||
+        forceType === 'BUY' ||
+        forceType === 'SELL' ||
+        forceType === 'MORNING' ||
+        testParam === '1' ||
+        testParam === 'true';
+
+      // Weekend Filter (Asia/Bangkok): Skip Sat all day, Sun all day, Mon before 09:30 unless forced/tested
+      if (thNow.isWeekendClosed && !bypassWeekend) {
         return res.status(200).json({
           success: true,
+          endpoint: req.path,
+          method: req.method,
           status: 'WEEKEND_MARKET_CLOSED',
           strategy: 'ME_GOLD_9999_MACRO_4H_1D',
           purity: '99.99%',
@@ -1046,33 +1568,108 @@ export function createApiApp(): express.Express {
           thailandTime: `วัน${thNow.dayName} ${thNow.dateKey} ${thNow.timeText} Asia/Bangkok`,
           dispatch: {
             morningReport: { skipped: true, reason: thNow.weekendReason },
-            signal: { skipped: true, reason: thNow.weekendReason }
+            buySignal: { skipped: true, reason: thNow.weekendReason },
+            sellSignal: { skipped: true, reason: thNow.weekendReason }
           },
           checkedAt: new Date().toISOString()
         });
       }
 
-      const settings = parseCronSettings(req.query as Record<string, unknown>);
-      const notifyMode = String(req.query.notify || 'telegram').toLowerCase();
+      const settings = parseCronSettings(params);
+      const notifyMode = String(params.notify || 'telegram').toLowerCase();
 
-      const [market, usdThb, fxHistories] = await Promise.all([
-        fetchXauUsdMacroData(),
-        fetchUsdThbRate(),
-        fetchUsdThbMacroHistories()
+      // Fetch external APIs (Swissquote / Binance / Yahoo Finance / ExchangeRate) with full isolation
+      const [marketRes, usdThbRes, fxHistoriesRes] = await Promise.allSettled([
+        fetchXauUsdMacroData(diagnostics),
+        fetchUsdThbRate(diagnostics),
+        fetchUsdThbMacroHistories(diagnostics)
       ]);
 
-      const candles4H = alignUsdThbToCandles(market.candles4H, fxHistories.fx4H, usdThb.rate);
-      const candles1D = alignUsdThbToCandles(market.candles1D, fxHistories.fxDaily, usdThb.rate);
+      const externalErrors: Array<{ service: string; error: string }> = [];
 
-      const evaluation = evaluateMeGoldMacro({
-        candles4H,
-        candles1D,
-        xauUsdPrice: market.quote.bid,
-        usdThbRate: usdThb.rate,
-        settings,
-        lastSignalAlertAt: cronState.lastSignalAlertAt,
-        lastSellSignalAlertAt: cronState.lastSellSignalAlertAt
-      });
+      if (marketRes.status === 'rejected') {
+        externalErrors.push({
+          service: 'XAUUSD Market Data (Swissquote / Binance / Yahoo Finance)',
+          error: sanitizeErrorMessage(marketRes.reason, 'ไม่สามารถดึงข้อมูลราคาทองคำ XAUUSD ได้')
+        });
+      } else if (marketRes.value.candles4H.length === 0 && marketRes.value.candles1D.length === 0) {
+        externalErrors.push({
+          service: 'XAUUSD Historical Candles (Binance / Yahoo Finance)',
+          error: 'ไม่สามารถดึงแท่งเทียน 4H และ 1D จากทั้ง Binance และ Yahoo Finance ได้'
+        });
+      }
+
+      if (usdThbRes.status === 'rejected') {
+        externalErrors.push({
+          service: 'USD/THB ExchangeRate (Yahoo Finance / ER-API / Frankfurter)',
+          error: sanitizeErrorMessage(usdThbRes.reason, 'ไม่สามารถดึงอัตราแลกเปลี่ยน USD/THB ได้')
+        });
+      }
+
+      if (fxHistoriesRes.status === 'rejected') {
+        warnings.push(
+          `Yahoo Finance FX History: ${sanitizeErrorMessage(fxHistoriesRes.reason, 'ดึงข้อมูลย้อนหลังค่าเงินบาทไม่สำเร็จ ใช้เรทปัจจุบันแทน')}`
+        );
+      }
+
+      if (externalErrors.length > 0 || marketRes.status !== 'fulfilled' || usdThbRes.status !== 'fulfilled') {
+        return res.status(502).json({
+          success: false,
+          status: 'EXTERNAL_API_ERROR',
+          stage: 'MARKET_DATA_FETCH',
+          endpoint: req.path,
+          method: req.method,
+          error:
+            externalErrors.map(e => `${e.service}: ${e.error}`).join(' | ') ||
+            'ดึงข้อมูลจาก API ภายนอกไม่สำเร็จ',
+          details: externalErrors,
+          warnings,
+          providers: diagnostics,
+          checkedAt: new Date().toISOString()
+        });
+      }
+
+      const market = marketRes.value;
+      const usdThb = usdThbRes.value;
+      const fxHistories =
+        fxHistoriesRes.status === 'fulfilled'
+          ? fxHistoriesRes.value
+          : { fxDaily: [], fx4H: [] };
+
+      // Collect non-fatal upstream warnings (e.g. primary failed, fallback succeeded)
+      for (const diag of diagnostics) {
+        if (!diag.ok && diag.error) {
+          warnings.push(`${diag.provider}: ${diag.error}`);
+        }
+      }
+
+      let evaluation;
+      try {
+        const candles4H = alignUsdThbToCandles(market.candles4H, fxHistories.fx4H, usdThb.rate);
+        const candles1D = alignUsdThbToCandles(market.candles1D, fxHistories.fxDaily, usdThb.rate);
+
+        evaluation = evaluateMeGoldMacro({
+          candles4H,
+          candles1D,
+          xauUsdPrice: market.quote.bid,
+          usdThbRate: usdThb.rate,
+          settings,
+          lastSignalAlertAt: cronState.lastSignalAlertAt,
+          lastSellSignalAlertAt: cronState.lastSellSignalAlertAt
+        });
+      } catch (evalErr: unknown) {
+        return res.status(500).json({
+          success: false,
+          status: 'EVALUATION_ERROR',
+          stage: 'INDICATOR_EVALUATION',
+          endpoint: req.path,
+          method: req.method,
+          error: sanitizeErrorMessage(evalErr, 'เกิดข้อผิดพลาดระหว่างคำนวณอินดิเคเตอร์และสัญญาณ'),
+          providers: diagnostics,
+          warnings,
+          checkedAt: new Date().toISOString()
+        });
+      }
 
       const { envBotToken, envChatId } = getEnvTelegramCredentials();
       const canNotifyTelegram = notifyMode !== 'none' && Boolean(envBotToken && envChatId);
@@ -1084,19 +1681,26 @@ export function createApiApp(): express.Express {
 
       // 1. Morning Summary Report once per weekday during 09:30 - 09:45 Asia/Bangkok
       const shouldSendMorning =
-        !evaluation.isWeekendClosed &&
+        (!evaluation.isWeekendClosed || forceType === 'MORNING') &&
         ((evaluation.isMorningReportWindow &&
           cronState.lastMorningReportDate !== evaluation.thailandDateKey) ||
           forceType === 'MORNING');
 
       if (shouldSendMorning && evaluation.ready) {
         if (canNotifyTelegram) {
-          const msg = formatTelegramMorningReport({ evaluation, settings });
-          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
-          morningReportResult = tgRes.body;
-          if (tgRes.body.success) {
-            cronState.lastMorningReportDate = evaluation.thailandDateKey;
-            status = 'MORNING_REPORT_SENT';
+          try {
+            const msg = formatTelegramMorningReport({ evaluation, settings });
+            const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+            morningReportResult = tgRes.body;
+            if (tgRes.body.success) {
+              cronState.lastMorningReportDate = evaluation.thailandDateKey;
+              status = 'MORNING_REPORT_SENT';
+            }
+          } catch (tgErr: unknown) {
+            morningReportResult = {
+              success: false,
+              error: sanitizeErrorMessage(tgErr, 'ส่ง Morning Report ผ่าน Telegram ไม่สำเร็จ')
+            };
           }
         } else {
           morningReportResult = {
@@ -1108,21 +1712,28 @@ export function createApiApp(): express.Express {
 
       // 2. STRONG MACRO BUY Dispatch (with 24H Buy Cooldown & Weekend Guard)
       const shouldSendBuy =
-        !evaluation.isWeekendClosed &&
+        (!evaluation.isWeekendClosed || forceType === 'BUY') &&
         evaluation.ready &&
         (evaluation.allPassed || forceType === 'BUY');
 
       if (shouldSendBuy) {
         if (canNotifyTelegram) {
-          const msg = formatTelegramMacroSignalMessage({
-            evaluation,
-            settings,
-            isManualTest: forceType === 'BUY'
-          });
-          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
-          signalResult = tgRes.body;
-          if (tgRes.body.success && forceType !== 'BUY') {
-            cronState.lastSignalAlertAt = Date.now();
+          try {
+            const msg = formatTelegramMacroSignalMessage({
+              evaluation,
+              settings,
+              isManualTest: forceType === 'BUY'
+            });
+            const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+            signalResult = tgRes.body;
+            if (tgRes.body.success && forceType !== 'BUY') {
+              cronState.lastSignalAlertAt = Date.now();
+            }
+          } catch (tgErr: unknown) {
+            signalResult = {
+              success: false,
+              error: sanitizeErrorMessage(tgErr, 'ส่งสัญญาณ Buy ผ่าน Telegram ไม่สำเร็จ')
+            };
           }
         }
         status = 'SIGNAL_STRONG_MACRO_BUY';
@@ -1130,21 +1741,28 @@ export function createApiApp(): express.Express {
 
       // 3. MACRO SELL (1D Overbought RSI >= 78) Dispatch (with independent 24H Sell Cooldown & Weekend Guard)
       const shouldSendSell =
-        !evaluation.isWeekendClosed &&
+        (!evaluation.isWeekendClosed || forceType === 'SELL') &&
         evaluation.ready &&
         (evaluation.macroSellReady || forceType === 'SELL');
 
       if (shouldSendSell) {
         if (canNotifyTelegram) {
-          const msg = formatTelegramMacroSellMessage({
-            evaluation,
-            settings,
-            isManualTest: forceType === 'SELL'
-          });
-          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
-          sellSignalResult = tgRes.body;
-          if (tgRes.body.success && forceType !== 'SELL') {
-            cronState.lastSellSignalAlertAt = Date.now();
+          try {
+            const msg = formatTelegramMacroSellMessage({
+              evaluation,
+              settings,
+              isManualTest: forceType === 'SELL'
+            });
+            const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+            sellSignalResult = tgRes.body;
+            if (tgRes.body.success && forceType !== 'SELL') {
+              cronState.lastSellSignalAlertAt = Date.now();
+            }
+          } catch (tgErr: unknown) {
+            sellSignalResult = {
+              success: false,
+              error: sanitizeErrorMessage(tgErr, 'ส่งสัญญาณ Sell ผ่าน Telegram ไม่สำเร็จ')
+            };
           }
         }
         status = 'SIGNAL_MACRO_SELL_1D_OVERBOUGHT';
@@ -1152,6 +1770,8 @@ export function createApiApp(): express.Express {
 
       return res.status(200).json({
         success: true,
+        endpoint: req.path,
+        method: req.method,
         status,
         strategy: 'ME_GOLD_9999_MACRO_4H_1D',
         purity: '99.99%',
@@ -1163,6 +1783,8 @@ export function createApiApp(): express.Express {
           thaiGoldBaht: evaluation.thaiGoldPrice,
           xauUsd: evaluation.xauUsdPrice,
           usdThb: evaluation.usdThbRate,
+          usdThbSource: usdThb.source,
+          xauSource: market.quote.source,
           multiplier: settings.multiplier
         },
         indicatorsThb: {
@@ -1192,13 +1814,28 @@ export function createApiApp(): express.Express {
           buySignal: signalResult,
           sellSignal: sellSignalResult
         },
+        warnings,
+        providers: diagnostics,
         checkedAt: new Date().toISOString()
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Cron scan failed';
-      return res.status(502).json({ success: false, error: msg });
+      return res.status(502).json({
+        success: false,
+        status: 'UNEXPECTED_SCAN_ERROR',
+        stage: 'SCAN_HANDLER',
+        endpoint: req.path,
+        method: req.method,
+        error: sanitizeErrorMessage(error, 'เกิดข้อผิดพลาดที่ไม่คาดคิดระหว่างสแกนสัญญาณ'),
+        warnings,
+        providers: diagnostics,
+        checkedAt: new Date().toISOString()
+      });
     }
-  });
+  };
+
+  // API: Server-Side Cron & Browser Scanner for ME GOLD 99.99% (supports both /api/cron/scan and /api/scan via GET/POST)
+  app.all('/api/cron/scan', handleMeGoldCronScan);
+  app.all('/api/scan', handleMeGoldCronScan);
 
   // API: Notification Log History
   app.get('/api/telegram/history', (_req, res) => {
@@ -1216,6 +1853,38 @@ export function createApiApp(): express.Express {
       time: new Date().toISOString()
     });
   });
+
+  // Global JSON Error Handler (prevents blank/HTML 500 Internal Server Error on malformed POST JSON or uncaught middleware errors)
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const errObj = err as { status?: number; statusCode?: number; type?: string };
+      const isBadJson = errObj?.type === 'entity.parse.failed' || errObj?.status === 400;
+      const statusCode = isBadJson
+        ? 400
+        : typeof errObj?.statusCode === 'number' && errObj.statusCode >= 400 && errObj.statusCode < 600
+        ? errObj.statusCode
+        : 500;
+
+      if (!res.headersSent) {
+        res.setHeader('Cache-Control', 'no-store, max-age=0');
+        return res.status(statusCode).json({
+          success: false,
+          status: isBadJson ? 'INVALID_JSON_BODY' : 'SERVER_ERROR',
+          endpoint: req.path,
+          method: req.method,
+          error: isBadJson
+            ? 'รูปแบบ JSON ใน Request Body ไม่ถูกต้อง'
+            : sanitizeErrorMessage(err, 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์'),
+          checkedAt: new Date().toISOString()
+        });
+      }
+    }
+  );
 
   return app;
 }
