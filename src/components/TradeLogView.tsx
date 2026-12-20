@@ -8,7 +8,7 @@ interface TradeLogViewProps {
   onClearLogs: () => void;
 }
 
-type LogFilter = 'ALL' | 'BUY' | 'SELL' | 'MORNING_REPORT';
+type LogFilter = 'ALL' | 'STRONG_MACRO_BUY' | 'MACRO_SELL' | 'MORNING_REPORT';
 
 function escapeCsvCell(value: string | number): string {
   const str = String(value ?? '');
@@ -25,8 +25,8 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
   const counts = useMemo(() => {
     return {
       ALL: logs.length,
-      BUY: logs.filter(l => l.type === 'BUY').length,
-      SELL: logs.filter(l => l.type === 'SELL').length,
+      STRONG_MACRO_BUY: logs.filter(l => l.type === 'STRONG_MACRO_BUY').length,
+      MACRO_SELL: logs.filter(l => l.type === 'MACRO_SELL').length,
       MORNING_REPORT: logs.filter(l => l.type === 'MORNING_REPORT').length
     };
   }, [logs]);
@@ -39,34 +39,32 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
   const handleExportCsv = () => {
     if (filteredLogs.length === 0) return;
     const headers = [
-      'เวลาไทย (UTC+7)',
+      'เวลาไทย (Asia/Bangkok)',
       'ประเภท',
-      'ราคาทองไทย ME GOLD (บาท)',
+      'ราคาทอง 99.99% (บาท)',
       'XAUUSD ($)',
       'USD/THB',
-      'ตัวคูณ',
-      'EMA 50',
-      'EMA 200',
-      'RSI ก่อนหน้า',
-      'RSI ปัจจุบัน',
-      'BB ล่าง',
-      'BB บน',
+      'ตัวคูณ 99.99%',
+      '1D EMA 200 (บาท)',
+      '1D RSI (ก่อน -> ล่าสุด)',
+      '4H RSI (ก่อน -> ล่าสุด)',
+      'TP1 +10% (บาท)',
+      'TP2 +20% (บาท)',
       'สถานะ Telegram',
       'หมายเหตุ'
     ];
     const rows = filteredLogs.map(entry => [
       entry.thailandTime,
       entry.type,
-      entry.thaiGoldPrice.toFixed(2),
-      entry.xauUsdPrice.toFixed(2),
-      entry.usdThbRate.toFixed(4),
-      entry.multiplier,
-      entry.ema50.toFixed(2),
-      entry.ema200.toFixed(2),
-      entry.rsiPrev.toFixed(2),
-      entry.rsiCurr.toFixed(2),
-      entry.bbLower.toFixed(2),
-      entry.bbUpper.toFixed(2),
+      (entry.thaiGoldPrice ?? 0).toFixed(2),
+      (entry.xauUsdPrice ?? 0).toFixed(2),
+      (entry.usdThbRate ?? 0).toFixed(4),
+      entry.multiplier ?? 0.4901,
+      (entry.ema200_1D ?? 0).toFixed(2),
+      `${(entry.rsiPrev1D ?? 0).toFixed(1)} -> ${(entry.rsiCurr1D ?? 0).toFixed(1)}`,
+      `${(entry.rsiPrev4H ?? 0).toFixed(1)} -> ${(entry.rsiCurr4H ?? 0).toFixed(1)}`,
+      (entry.tp1Baht ?? 0).toFixed(2),
+      (entry.tp2Baht ?? 0).toFixed(2),
       entry.telegramSent ? 'ส่งสำเร็จ' : entry.telegramStatus,
       entry.note
     ]);
@@ -81,7 +79,7 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `megold-trade-log-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `megold-macro-trade-log-${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -90,23 +88,23 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
 
   const tabs: Array<{ id: LogFilter; label: string; count: number }> = [
     { id: 'ALL', label: 'ทั้งหมด', count: counts.ALL },
-    { id: 'BUY', label: 'สัญญาณ BUY', count: counts.BUY },
-    { id: 'SELL', label: 'สัญญาณ SELL', count: counts.SELL },
+    { id: 'STRONG_MACRO_BUY', label: 'STRONG MACRO BUY', count: counts.STRONG_MACRO_BUY },
+    { id: 'MACRO_SELL', label: 'MACRO SELL (1D)', count: counts.MACRO_SELL },
     { id: 'MORNING_REPORT', label: 'สรุปรอบเช้า', count: counts.MORNING_REPORT }
   ];
 
   const getTypeBadge = (type: TradeLogEntry['type']) => {
     switch (type) {
-      case 'BUY':
+      case 'STRONG_MACRO_BUY':
         return (
-          <span className="inline-flex px-2 py-0.5 text-xs font-mono-numbers font-bold rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/40">
-            BUY
+          <span className="inline-flex px-2 py-0.5 text-xs font-mono-numbers font-bold rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/40 whitespace-nowrap">
+            MACRO BUY
           </span>
         );
-      case 'SELL':
+      case 'MACRO_SELL':
         return (
-          <span className="inline-flex px-2 py-0.5 text-xs font-mono-numbers font-bold rounded bg-rose-500/15 text-rose-400 border border-rose-500/40">
-            SELL
+          <span className="inline-flex px-2 py-0.5 text-xs font-mono-numbers font-bold rounded bg-rose-500/15 text-rose-400 border border-rose-500/40 whitespace-nowrap">
+            MACRO SELL
           </span>
         );
       case 'MORNING_REPORT':
@@ -128,9 +126,9 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
     <section className="space-y-4">
       <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-lg font-bold text-white">บันทึกประวัติสัญญาณซื้อ-ขาย (Trade Log)</h1>
+          <h1 className="text-lg font-bold text-white">บันทึกประวัติสัญญาณเทรนด์มหภาค (Trade Log)</h1>
           <p className="text-xs text-slate-400 mt-1">
-            เก็บประวัติการแจ้งเตือน BUY/SELL และรายงานสรุปรอบเช้าพร้อมราคาทองไทย ME GOLD 96.5% และค่าอินดิเคเตอร์ 1H ณ เวลานั้น
+            เก็บประวัติสัญญาณ STRONG MACRO BUY (+10% / +20%), สัญญาณ MACRO SELL (1D Overbought RSI ≥ 78) และสรุปรอบเช้า
           </p>
         </div>
 
@@ -145,8 +143,8 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
             <span>ส่งออก CSV</span>
           </button>
 
-          {logs.length > 0 && (
-            confirmClear ? (
+          {logs.length > 0 &&
+            (confirmClear ? (
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -175,8 +173,7 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>ล้างประวัติ</span>
               </button>
-            )
-          )}
+            ))}
         </div>
       </div>
 
@@ -208,7 +205,7 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
             <ClipboardList className="w-8 h-8 text-slate-600 mx-auto" />
             <p className="text-sm font-medium text-slate-300">ยังไม่มีรายการบันทึกในหมวดนี้</p>
             <p className="text-xs text-slate-500">
-              เมื่อระบบตรวจพบสัญญาณที่ผ่านตัวกรองครบ 4 ชั้น หรือส่งรายงานรอบเช้า รายการจะถูกบันทึกไว้ที่นี่โดยอัตโนมัติ
+              เมื่อระบบตรวจพบสัญญาณ STRONG MACRO BUY หรือ MACRO SELL (1D Overbought) รายการจะถูกบันทึกไว้ที่นี่โดยอัตโนมัติ
             </p>
           </div>
         ) : (
@@ -216,13 +213,13 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-800 bg-[#0d131f] text-xs font-semibold text-slate-400">
-                  <th className="py-3 px-4 whitespace-nowrap">เวลาไทย (UTC+7)</th>
+                  <th className="py-3 px-4 whitespace-nowrap">เวลาไทย (Asia/Bangkok)</th>
                   <th className="py-3 px-4 whitespace-nowrap">ประเภท</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">ราคาทองไทย (บาท)</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">XAUUSD ($)</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">USD/THB</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">RSI (ก่อน → ล่าสุด)</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">EMA 200</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">ราคาทอง 99.99% (บาท)</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">TP1 (+10%)</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">TP2 (+20%)</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">1D RSI</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">4H RSI</th>
                   <th className="py-3 px-4 whitespace-nowrap">Telegram</th>
                   <th className="py-3 px-4">หมายเหตุ</th>
                 </tr>
@@ -235,19 +232,21 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap">{getTypeBadge(entry.type)}</td>
                     <td className="py-3 px-4 text-right font-mono-numbers font-bold text-amber-300 whitespace-nowrap">
-                      {formatThaiCurrency(entry.thaiGoldPrice)}
+                      {formatThaiCurrency(entry.thaiGoldPrice ?? 0)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono-numbers text-emerald-400 whitespace-nowrap">
+                      {entry.type === 'MACRO_SELL' ? '—' : formatThaiCurrency(entry.tp1Baht ?? 0)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono-numbers text-emerald-300 font-semibold whitespace-nowrap">
+                      {entry.type === 'MACRO_SELL' ? '—' : formatThaiCurrency(entry.tp2Baht ?? 0)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono-numbers text-rose-300 whitespace-nowrap">
+                      {entry.rsiPrev1D != null && entry.rsiCurr1D != null
+                        ? `${entry.rsiPrev1D.toFixed(1)} → ${entry.rsiCurr1D.toFixed(1)}`
+                        : '—'}
                     </td>
                     <td className="py-3 px-4 text-right font-mono-numbers text-slate-200 whitespace-nowrap">
-                      ${entry.xauUsdPrice.toFixed(2)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-slate-300 whitespace-nowrap">
-                      {entry.usdThbRate.toFixed(3)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-slate-200 whitespace-nowrap">
-                      {entry.rsiPrev.toFixed(1)} → {entry.rsiCurr.toFixed(1)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-orange-300 whitespace-nowrap">
-                      ${entry.ema200.toFixed(2)}
+                      {(entry.rsiPrev4H ?? 0).toFixed(1)} → {(entry.rsiCurr4H ?? 0).toFixed(1)}
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap">
                       {entry.telegramSent ? (

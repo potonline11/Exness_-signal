@@ -5,21 +5,24 @@ import type {
   IndicatorSeries,
   MeGoldEvaluation,
   MeGoldSettings,
+  MeGoldTradePlan,
   SignalDirection
 } from '../types/trading.js';
 
+export const DEFAULT_MULTIPLIER_9999 = 0.4901; // 15.244g / 31.1035g for 99.99% Gold Bullion
+
 export const DEFAULT_MEGOLD_SETTINGS: MeGoldSettings = {
-  multiplier: 0.4742,
-  primeStartMinutes: 9 * 60 + 30, // 09:30 UTC+7
-  primeEndMinutes: 23 * 60 + 30, // 23:30 UTC+7
+  multiplier: DEFAULT_MULTIPLIER_9999,
+  primeStartMinutes: 9 * 60 + 30, // 09:30 Asia/Bangkok (UTC+7)
+  primeEndMinutes: 23 * 60 + 30, // 23:30 Asia/Bangkok (UTC+7)
   emaFastPeriod: 50,
   emaSlowPeriod: 200,
   rsiPeriod: 14,
-  rsiBuyMax: 38,
-  rsiSellMin: 70,
+  rsiBuyMax: 40, // 4H RSI pullback <= 40 then hook up
+  rsiSellMin1D: 78, // 1D Overbought Macro Sell >= 78
   bbPeriod: 20,
   bbStdDev: 2,
-  cooldownHours: 4,
+  cooldownHours: 24, // 24-hour macro cooldown (independent for Buy & Sell)
   autoScanEnabled: true,
   autoTelegramEnabled: true,
   autoMorningReportEnabled: true,
@@ -28,8 +31,14 @@ export const DEFAULT_MEGOLD_SETTINGS: MeGoldSettings = {
   telegramChatId: ''
 };
 
+const THAI_WEEKDAYS = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
+
 /**
- * Thailand Time (UTC+7) helper independent of browser/server local timezone
+ * Thailand Time (Asia/Bangkok, UTC+7) helper independent of local timezone.
+ * Global Market Weekend Filter:
+ *   - Saturday (day 6): Closed all day
+ *   - Sunday (day 0): Closed all day
+ *   - Monday (day 1) before 09:30: Closed
  */
 export function getThailandTimeInfo(nowMs: number = Date.now()) {
   const thMs = nowMs + 7 * 60 * 60 * 1000;
@@ -37,6 +46,7 @@ export function getThailandTimeInfo(nowMs: number = Date.now()) {
   const year = d.getUTCFullYear();
   const month = String(d.getUTCMonth() + 1).padStart(2, '0');
   const day = String(d.getUTCDate()).padStart(2, '0');
+  const dayOfWeek = d.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
   const hour = d.getUTCHours();
   const minute = d.getUTCMinutes();
   const second = d.getUTCSeconds();
@@ -45,16 +55,35 @@ export function getThailandTimeInfo(nowMs: number = Date.now()) {
   const dateKey = `${year}-${month}-${day}`;
   const timeText = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}`;
   const hmText = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const dayName = THAI_WEEKDAYS[dayOfWeek] || '';
+
+  const isSaturday = dayOfWeek === 6;
+  const isSunday = dayOfWeek === 0;
+  const isMondayBeforeOpen = dayOfWeek === 1 && totalMinutes < 9 * 60 + 30;
+  const isWeekendClosed = isSaturday || isSunday || isMondayBeforeOpen;
+
+  let weekendReason = '';
+  if (isSaturday) {
+    weekendReason = 'วันเสาร์ — ตลาดทองคำโลกปิดทำการตลอดวัน';
+  } else if (isSunday) {
+    weekendReason = 'วันอาทิตย์ — ตลาดทองคำโลกปิดทำการตลอดวัน';
+  } else if (isMondayBeforeOpen) {
+    weekendReason = 'วันจันทร์ก่อน 09:30 น. — รอตลาดเปิดช่วง Prime Time (Asia/Bangkok)';
+  }
 
   return {
     dateKey,
     timeText,
     hmText,
+    dayOfWeek,
+    dayName,
     hour,
     minute,
     totalMinutes,
-    // Morning summary window: 09:30 - 09:45 Thailand time
-    isMorningReportWindow: totalMinutes >= 9 * 60 + 30 && totalMinutes <= 9 * 60 + 45
+    isWeekendClosed,
+    weekendReason,
+    isMorningReportWindow:
+      !isWeekendClosed && totalMinutes >= 9 * 60 + 30 && totalMinutes <= 9 * 60 + 45
   };
 }
 
@@ -76,19 +105,86 @@ export function formatCooldownRemaining(ms: number): string {
 }
 
 /**
- * Thai Gold 96.5% ME GOLD Buy Offer Estimate (THB per Baht-weight)
- * Formula: XAUUSD * USD/THB * multiplier (default 0.4742)
+ * Thai Gold 99.99% ME GOLD Price (THB per Baht-weight)
+ * Formula: XAUUSD * USD/THB * multiplier (default 0.4901)
  */
 export function calculateMeGoldBahtPrice(
   xauUsdPrice: number,
   usdThbRate: number,
-  multiplier: number = 0.4742
+  multiplier: number = DEFAULT_MULTIPLIER_9999
 ): number {
   if (!Number.isFinite(xauUsdPrice) || !Number.isFinite(usdThbRate) || !Number.isFinite(multiplier)) {
     return 0;
   }
   if (xauUsdPrice <= 0 || usdThbRate <= 0 || multiplier <= 0) return 0;
   return Number((xauUsdPrice * usdThbRate * multiplier).toFixed(2));
+}
+
+/**
+ * Convert historical XAUUSD candles (4H or 1D) into ME GOLD 99.99% (THB) candles
+ * using each bar's aligned USD/THB rate * multiplier.
+ */
+export function buildThaiGoldCandles(
+  xauCandles: Candle[],
+  liveXauUsd: number,
+  liveUsdThb: number,
+  multiplier: number
+): Candle[] {
+  if (!xauCandles.length || liveUsdThb <= 0 || multiplier <= 0) return [];
+  const lastIdx = xauCandles.length - 1;
+
+  return xauCandles.map((c, idx) => {
+    const fx =
+      idx === lastIdx
+        ? liveUsdThb
+        : typeof c.usdThb === 'number' && c.usdThb > 20 && c.usdThb < 60
+        ? c.usdThb
+        : liveUsdThb;
+
+    const factor = fx * multiplier;
+    const open = Number((c.open * factor).toFixed(2));
+    const closeXau = idx === lastIdx && liveXauUsd > 0 ? liveXauUsd : c.close;
+    const close = Number((closeXau * factor).toFixed(2));
+    const rawHigh = Number((c.high * factor).toFixed(2));
+    const rawLow = Number((c.low * factor).toFixed(2));
+
+    return {
+      time: c.time,
+      open,
+      high: Math.max(rawHigh, open, close),
+      low: Math.min(rawLow, open, close),
+      close,
+      volume: c.volume,
+      usdThb: fx
+    };
+  });
+}
+
+/**
+ * Macro Trend Profit Targets (NO Stop Loss):
+ *  - TP1: Current Price + 10%
+ *  - TP2: Current Price + 20%
+ */
+export function calculateMacroTradePlan(thaiGoldPrice: number): MeGoldTradePlan {
+  if (!Number.isFinite(thaiGoldPrice) || thaiGoldPrice <= 0) {
+    return {
+      tp1Baht: 0,
+      tp2Baht: 0,
+      tp1DiffBaht: 0,
+      tp2DiffBaht: 0
+    };
+  }
+
+  const currentRounded = Math.round(thaiGoldPrice);
+  const tp1Baht = Number((thaiGoldPrice * 1.1).toFixed(2));
+  const tp2Baht = Number((thaiGoldPrice * 1.2).toFixed(2));
+
+  return {
+    tp1Baht,
+    tp2Baht,
+    tp1DiffBaht: Math.max(1, Math.round(tp1Baht) - currentRounded),
+    tp2DiffBaht: Math.max(1, Math.round(tp2Baht) - currentRounded)
+  };
 }
 
 export function computeEmaSeries(closes: number[], period: number): Array<number | null> {
@@ -171,216 +267,360 @@ export function computeBollingerSeries(
   return result;
 }
 
-export function evaluateMeGold1H(params: {
-  candles: Candle[];
+function buildIndicatorSeries(candles: Candle[], settings: MeGoldSettings): IndicatorSeries {
+  const closes = candles.map(c => c.close);
+  return {
+    ema50: computeEmaSeries(closes, settings.emaFastPeriod),
+    ema200: computeEmaSeries(closes, settings.emaSlowPeriod),
+    rsi: computeRsiSeries(closes, settings.rsiPeriod),
+    bb: computeBollingerSeries(closes, settings.bbPeriod, settings.bbStdDev)
+  };
+}
+
+/**
+ * Evaluate Strict Macro Trend (1D Trend + 4H Dip Pullback Entry) on Thai Gold 99.99% (THB)
+ */
+export function evaluateMeGoldMacro(params: {
+  candles4H: Candle[];
+  candles1D: Candle[];
   xauUsdPrice: number;
   usdThbRate: number;
   settings: MeGoldSettings;
   lastSignalAlertAt: number;
+  lastSellSignalAlertAt?: number;
   nowMs?: number;
 }): MeGoldEvaluation {
-  const { candles, xauUsdPrice, usdThbRate, settings, lastSignalAlertAt, nowMs = Date.now() } = params;
+  const {
+    candles4H,
+    candles1D,
+    xauUsdPrice,
+    usdThbRate,
+    settings,
+    lastSignalAlertAt,
+    lastSellSignalAlertAt = 0,
+    nowMs = Date.now()
+  } = params;
   const thTime = getThailandTimeInfo(nowMs);
-  const closes = candles.map(c => c.close);
 
-  const ema50Series = computeEmaSeries(closes, settings.emaFastPeriod);
-  const ema200Series = computeEmaSeries(closes, settings.emaSlowPeriod);
-  const rsiSeries = computeRsiSeries(closes, settings.rsiPeriod);
-  const bbSeries = computeBollingerSeries(closes, settings.bbPeriod, settings.bbStdDev);
+  const liveXau =
+    xauUsdPrice > 0
+      ? xauUsdPrice
+      : candles4H.length > 0
+      ? candles4H[candles4H.length - 1].close
+      : 0;
 
-  const series: IndicatorSeries = {
-    ema50: ema50Series,
-    ema200: ema200Series,
-    rsi: rsiSeries,
-    bb: bbSeries
-  };
+  const thaiCandles4H = buildThaiGoldCandles(candles4H, liveXau, usdThbRate, settings.multiplier);
+  const thaiCandles1D = buildThaiGoldCandles(candles1D, liveXau, usdThbRate, settings.multiplier);
 
-  const n = candles.length;
-  const livePrice = xauUsdPrice > 0 ? xauUsdPrice : n > 0 ? candles[n - 1].close : 0;
-  const thaiGoldPrice = calculateMeGoldBahtPrice(livePrice, usdThbRate, settings.multiplier);
+  const series4H = buildIndicatorSeries(thaiCandles4H, settings);
+  const series1D = buildIndicatorSeries(thaiCandles1D, settings);
+
+  const n4H = thaiCandles4H.length;
+  const n1D = thaiCandles1D.length;
+
+  const thaiGoldPrice = calculateMeGoldBahtPrice(liveXau, usdThbRate, settings.multiplier);
+  const prev4HClose = n4H >= 2 ? thaiCandles4H[n4H - 2].close : thaiGoldPrice;
+  const thaiGoldChange4H = n4H >= 2 ? Number((thaiGoldPrice - prev4HClose).toFixed(2)) : 0;
+  const thaiGoldChange4HPct =
+    n4H >= 2 && prev4HClose > 0 ? Number(((thaiGoldChange4H / prev4HClose) * 100).toFixed(2)) : 0;
+
+  const tradePlan = calculateMacroTradePlan(thaiGoldPrice);
 
   const cooldownMs = Math.max(0, settings.cooldownHours) * 60 * 60 * 1000;
   const elapsedSinceAlert = lastSignalAlertAt > 0 ? nowMs - lastSignalAlertAt : Number.MAX_SAFE_INTEGER;
   const cooldownActive = lastSignalAlertAt > 0 && elapsedSinceAlert < cooldownMs;
   const cooldownRemainingMs = cooldownActive ? Math.max(0, cooldownMs - elapsedSinceAlert) : 0;
 
-  // 1) Prime Time Filter: 09:30 - 23:30 UTC+7
+  const elapsedSinceSellAlert =
+    lastSellSignalAlertAt > 0 ? nowMs - lastSellSignalAlertAt : Number.MAX_SAFE_INTEGER;
+  const sellCooldownActive = lastSellSignalAlertAt > 0 && elapsedSinceSellAlert < cooldownMs;
+  const sellCooldownRemainingMs = sellCooldownActive
+    ? Math.max(0, cooldownMs - elapsedSinceSellAlert)
+    : 0;
+
+  // 1) Prime Time & Weekend Filter (Asia/Bangkok)
   const inPrimeWindow =
-    settings.primeStartMinutes <= settings.primeEndMinutes
+    !thTime.isWeekendClosed &&
+    (settings.primeStartMinutes <= settings.primeEndMinutes
       ? thTime.totalMinutes >= settings.primeStartMinutes &&
         thTime.totalMinutes <= settings.primeEndMinutes
       : thTime.totalMinutes >= settings.primeStartMinutes ||
-        thTime.totalMinutes <= settings.primeEndMinutes;
+        thTime.totalMinutes <= settings.primeEndMinutes);
 
   const primeTime: FilterCheckResult = {
     key: 'primeTime',
-    title: '1. Prime Time Filter',
+    title: '1. Prime Time & Weekend Filter',
     passed: inPrimeWindow,
-    summary: `${thTime.hmText} น. (UTC+7)`,
-    detail: inPrimeWindow
-      ? `อยู่ในช่วงเวลาทำงาน ${formatMinutesToHHMM(settings.primeStartMinutes)} - ${formatMinutesToHHMM(settings.primeEndMinutes)} น.`
+    summary: thTime.isWeekendClosed
+      ? `ตลาดโลกปิด (วัน${thTime.dayName} ${thTime.hmText} น.)`
+      : `วัน${thTime.dayName} ${thTime.hmText} น. (Asia/Bangkok)`,
+    detail: thTime.isWeekendClosed
+      ? thTime.weekendReason
+      : inPrimeWindow
+      ? `เปิดสแกนช่วง ${formatMinutesToHHMM(settings.primeStartMinutes)} - ${formatMinutesToHHMM(settings.primeEndMinutes)} น. (จันทร์–ศุกร์)`
       : `นอกช่วงเวลา ${formatMinutesToHHMM(settings.primeStartMinutes)} - ${formatMinutesToHHMM(settings.primeEndMinutes)} น.`
   };
 
-  const hasEnoughBars =
-    n >= Math.max(settings.emaSlowPeriod + 2, 205) &&
-    ema200Series[n - 1] !== null &&
-    ema50Series[n - 1] !== null &&
-    rsiSeries[n - 1] !== null &&
-    rsiSeries[n - 2] !== null &&
-    bbSeries[n - 1].upper !== null &&
-    bbSeries[n - 1].lower !== null;
+  const hasEnough1D =
+    n1D >= Math.max(settings.emaSlowPeriod + 1, 201) &&
+    series1D.ema200[n1D - 1] !== null &&
+    series1D.ema50[n1D - 1] !== null &&
+    series1D.rsi[n1D - 1] !== null &&
+    series1D.rsi[n1D - 2] !== null &&
+    series1D.bb[n1D - 1].upper !== null;
 
-  if (!hasEnoughBars) {
-    const waitingFilter = (key: FilterCheckResult['key'], title: string): FilterCheckResult => ({
+  const hasEnough4H =
+    n4H >= Math.max(settings.emaSlowPeriod + 1, 201) &&
+    series4H.ema50[n4H - 1] !== null &&
+    series4H.ema200[n4H - 1] !== null &&
+    series4H.rsi[n4H - 1] !== null &&
+    series4H.rsi[n4H - 2] !== null &&
+    series4H.bb[n4H - 1].lower !== null &&
+    series4H.bb[n4H - 1].upper !== null;
+
+  if (!hasEnough1D || !hasEnough4H) {
+    const waiting = (key: FilterCheckResult['key'], title: string): FilterCheckResult => ({
       key,
       title,
       passed: false,
       directionTag: 'NONE',
-      summary: 'กำลังโหลดข้อมูล 1H',
-      detail: `ต้องการอย่างน้อย ${settings.emaSlowPeriod + 2} แท่ง (ปัจจุบัน ${n} แท่ง)`
+      summary: 'กำลังโหลดข้อมูล 4H & 1D',
+      detail: `4H: ${n4H} แท่ง · 1D: ${n1D} แท่ง (ต้องการ ≥ ${settings.emaSlowPeriod + 1} แท่ง)`
     });
 
     return {
       ready: false,
-      barsCount: n,
+      bars4HCount: n4H,
+      bars1DCount: n1D,
       thailandDateKey: thTime.dateKey,
       thailandTimeText: thTime.timeText,
+      thailandDayName: thTime.dayName,
+      isWeekendClosed: thTime.isWeekendClosed,
+      weekendReason: thTime.weekendReason,
       isMorningReportWindow: thTime.isMorningReportWindow,
-      xauUsdPrice: livePrice,
+      xauUsdPrice: liveXau,
       usdThbRate,
       thaiGoldPrice,
-      ema50: 0,
-      ema200: 0,
-      rsiPrev: 50,
-      rsiCurr: 50,
-      bbUpper: 0,
-      bbMiddle: 0,
-      bbLower: 0,
+      thaiGoldChange4H: 0,
+      thaiGoldChange4HPct: 0,
+      ema50_1D: 0,
+      ema200_1D: 0,
+      rsiPrev1D: 50,
+      rsiCurr1D: 50,
+      bbUpper1D: 0,
+      isOverbought1D: false,
+      rsiHookDown1D: false,
+      breakUpperBB1D: false,
+      ema50_4H: 0,
+      ema200_4H: 0,
+      rsiPrev4H: 50,
+      rsiCurr4H: 50,
+      bbUpper4H: 0,
+      bbMiddle4H: 0,
+      bbLower4H: 0,
+      nearEma50_4H: false,
+      nearLowerBB_4H: false,
+      tradePlan,
       cooldownActive,
       cooldownRemainingMs,
+      sellCooldownActive,
+      sellCooldownRemainingMs,
       filters: {
         primeTime,
-        majorTrend: waitingFilter('majorTrend', '2. Major Trend Filter'),
-        rsiHook: waitingFilter('rsiHook', '3. RSI Hook Filter'),
-        bbCooldown: waitingFilter('bbCooldown', '4. Bollinger Bands & Cooldown')
+        macroTrend1D: waiting('macroTrend1D', '2. เทรนด์รายวัน 1D (Macro Uptrend)'),
+        rsiHook4H: waiting('rsiHook4H', '3. จังหวะย่อตัว 4H RSI Hook Up'),
+        pullbackCooldown4H: waiting('pullbackCooldown4H', '4. โซนแนวรับ 4H & Cooldown 24 ชม.'),
+        overbought1D: waiting('overbought1D', `5. 1D Overbought Filter (RSI ≥ ${settings.rsiSellMin1D})`)
       },
       allPassed: false,
+      macroSellReady: false,
       signal: 'NONE',
-      evaluatedBarTime: n > 0 ? candles[n - 1].time : 0,
-      series
+      evaluatedBarTime: n4H > 0 ? thaiCandles4H[n4H - 1].time : 0,
+      evaluated1DBarTime: n1D > 0 ? thaiCandles1D[n1D - 1].time : 0,
+      thaiCandles4H,
+      thaiCandles1D,
+      series4H,
+      series1D
     };
   }
 
-  const currBar = candles[n - 1];
-  const ema50 = Number((ema50Series[n - 1] as number).toFixed(2));
-  const ema200 = Number((ema200Series[n - 1] as number).toFixed(2));
-  const rsiCurr = Number((rsiSeries[n - 1] as number).toFixed(2));
-  const rsiPrev = Number((rsiSeries[n - 2] as number).toFixed(2));
-  const bbUpper = Number((bbSeries[n - 1].upper as number).toFixed(2));
-  const bbMiddle = Number((bbSeries[n - 1].middle as number).toFixed(2));
-  const bbLower = Number((bbSeries[n - 1].lower as number).toFixed(2));
+  const currBar4H = thaiCandles4H[n4H - 1];
+  const currBar1D = thaiCandles1D[n1D - 1];
+  const ema50_1D = Number((series1D.ema50[n1D - 1] as number).toFixed(2));
+  const ema200_1D = Number((series1D.ema200[n1D - 1] as number).toFixed(2));
+  const rsiCurr1D = Number((series1D.rsi[n1D - 1] as number).toFixed(2));
+  const rsiPrev1D = Number((series1D.rsi[n1D - 2] as number).toFixed(2));
+  const bbUpper1D = Number((series1D.bb[n1D - 1].upper as number).toFixed(2));
 
-  // 2) Major Trend Filter: Current Price > EMA 200 AND EMA 50 > EMA 200 (Major Uptrend)
-  const priceAboveEma200 = livePrice > ema200;
-  const ema50AboveEma200 = ema50 > ema200;
-  const majorTrendPassed = priceAboveEma200 && ema50AboveEma200;
+  const ema50_4H = Number((series4H.ema50[n4H - 1] as number).toFixed(2));
+  const ema200_4H = Number((series4H.ema200[n4H - 1] as number).toFixed(2));
+  const rsiCurr4H = Number((series4H.rsi[n4H - 1] as number).toFixed(2));
+  const rsiPrev4H = Number((series4H.rsi[n4H - 2] as number).toFixed(2));
+  const bbUpper4H = Number((series4H.bb[n4H - 1].upper as number).toFixed(2));
+  const bbMiddle4H = Number((series4H.bb[n4H - 1].middle as number).toFixed(2));
+  const bbLower4H = Number((series4H.bb[n4H - 1].lower as number).toFixed(2));
 
-  const majorTrend: FilterCheckResult = {
-    key: 'majorTrend',
-    title: '2. Major Trend Filter',
-    passed: majorTrendPassed,
-    directionTag: majorTrendPassed ? 'BUY' : 'NONE',
-    summary: majorTrendPassed ? 'ขาขึ้นใหญ่ (Bullish)' : 'ยังไม่เข้าเงื่อนไขขาขึ้นใหญ่',
-    detail: `ราคา $${livePrice.toFixed(2)} ${priceAboveEma200 ? '>' : '≤'} EMA200 $${ema200.toFixed(2)} · EMA50 $${ema50.toFixed(2)}`
+  // 2) Strict 1D Macro Uptrend Filter: Current Price > EMA 200 (1D) AND EMA 50 (1D) > EMA 200 (1D)
+  const priceAboveEma200_1D = thaiGoldPrice > ema200_1D;
+  const ema50AboveEma200_1D = ema50_1D > ema200_1D;
+  const macroTrend1DPassed = priceAboveEma200_1D && ema50AboveEma200_1D;
+
+  const macroTrend1D: FilterCheckResult = {
+    key: 'macroTrend1D',
+    title: '2. เทรนด์รายวัน 1D (Macro Uptrend)',
+    passed: macroTrend1DPassed,
+    directionTag: macroTrend1DPassed ? 'STRONG_MACRO_BUY' : 'NONE',
+    summary: macroTrend1DPassed ? 'ขาขึ้นใหญ่แข็งแกร่ง (1D Bullish)' : 'ยังไม่เข้าเงื่อนไขขาขึ้นรายวัน',
+    detail: `ราคา ${formatThaiCurrency(thaiGoldPrice)} ${priceAboveEma200_1D ? '>' : '≤'} EMA200(1D) ${formatThaiCurrency(ema200_1D)} · EMA50(1D) ${formatThaiCurrency(ema50_1D)}`
   };
 
-  // 3) RSI (14) Hook Filter:
-  // BUY: prev <= 38 & curr > prev (หักหัวขึ้น)
-  // SELL: prev >= 70 & curr < prev (หักหัวลง)
-  const rsiBuyHook = rsiPrev <= settings.rsiBuyMax && rsiCurr > rsiPrev;
-  const rsiSellHook = rsiPrev >= settings.rsiSellMin && rsiCurr < rsiPrev;
-  const rsiHookPassed = rsiBuyHook || rsiSellHook;
-  const rsiDirection: SignalDirection = rsiBuyHook ? 'BUY' : rsiSellHook ? 'SELL' : 'NONE';
+  // 3) 4H RSI (14) Pullback & Hook Up: RSI[prev] <= 40 AND RSI[curr] > RSI[prev]
+  const rsiHook4HPassed = rsiPrev4H <= settings.rsiBuyMax && rsiCurr4H > rsiPrev4H;
 
-  const rsiHook: FilterCheckResult = {
-    key: 'rsiHook',
-    title: '3. RSI (14) Hook Filter',
-    passed: rsiHookPassed,
-    directionTag: rsiDirection,
-    summary: `RSI ${rsiPrev.toFixed(1)} → ${rsiCurr.toFixed(1)}`,
-    detail: rsiBuyHook
-      ? `สัญญาณซื้อ: RSI แท่งก่อน ≤ ${settings.rsiBuyMax} และหักหัวขึ้น`
-      : rsiSellHook
-      ? `สัญญาณขาย: RSI แท่งก่อน ≥ ${settings.rsiSellMin} และหักหัวลง`
-      : `รอ RSI ≤ ${settings.rsiBuyMax} หักขึ้น (ซื้อ) หรือ ≥ ${settings.rsiSellMin} หักลง (ขาย)`
+  const rsiHook4H: FilterCheckResult = {
+    key: 'rsiHook4H',
+    title: '3. จังหวะย่อตัว 4H RSI (14) Hook Up',
+    passed: rsiHook4HPassed,
+    directionTag: rsiHook4HPassed ? 'STRONG_MACRO_BUY' : 'NONE',
+    summary: `RSI (4H) ${rsiPrev4H.toFixed(1)} → ${rsiCurr4H.toFixed(1)}`,
+    detail: rsiHook4HPassed
+      ? `ย่อตัว ≤ ${settings.rsiBuyMax} และเริ่มหักหัวขึ้นบนกราฟ 4H แล้ว`
+      : `รอ RSI (4H) ย่อลง ≤ ${settings.rsiBuyMax} แล้วหักหัวขึ้น (Hook Up)`
   };
 
-  // 4) Bollinger Bands (20, 2) & Cooldown (4H)
-  const touchLowerBB = currBar.low <= bbLower || livePrice <= bbLower;
-  const touchUpperBB = currBar.high >= bbUpper || livePrice >= bbUpper;
+  // 4) 4H Pullback Support Zone (Near EMA 50 (4H) or Lower BB (4H)) & 24H Cooldown
+  // "ใกล้เส้น EMA 50 (4H)" = within +0.5% above EMA50 or below it
+  // "ใกล้ขอบล่าง Bollinger Bands (4H)" = within +0.3% above Lower BB or touching/piercing it
+  const nearEma50_4H =
+    currBar4H.low <= ema50_4H * 1.005 || thaiGoldPrice <= ema50_4H * 1.005;
+  const nearLowerBB_4H =
+    currBar4H.low <= bbLower4H * 1.003 || thaiGoldPrice <= bbLower4H * 1.003;
+  const inPullbackZone = nearEma50_4H || nearLowerBB_4H;
+  const pullbackPassed = !cooldownActive && inPullbackZone;
 
-  let bbDirection: SignalDirection = 'NONE';
-  if (touchLowerBB) bbDirection = 'BUY';
-  else if (touchUpperBB) bbDirection = 'SELL';
-
-  const bbPassed = !cooldownActive && (touchLowerBB || touchUpperBB);
-  const bbCooldown: FilterCheckResult = {
-    key: 'bbCooldown',
-    title: '4. Bollinger Bands & Cooldown',
-    passed: bbPassed,
-    directionTag: bbDirection,
-    summary: cooldownActive
-      ? `Cooldown ${formatCooldownRemaining(cooldownRemainingMs)}`
-      : touchLowerBB
-      ? 'แตะขอบล่าง BB (โซนซื้อ)'
-      : touchUpperBB
-      ? 'แตะขอบบน BB (โซนขาย)'
-      : 'ราคาอยู่กลางกรอบ BB',
-    detail: cooldownActive
-      ? `หน่วงเวลา ${settings.cooldownHours} ชม. หลังส่งแจ้งเตือนล่าสุด`
-      : `BB ล่าง $${bbLower.toFixed(2)} · BB บน $${bbUpper.toFixed(2)}`
-  };
-
-  let signal: SignalDirection = 'NONE';
-  if (primeTime.passed && majorTrend.passed && !cooldownActive) {
-    if (rsiBuyHook && touchLowerBB) {
-      signal = 'BUY';
-    } else if (rsiSellHook && touchUpperBB) {
-      signal = 'SELL';
-    }
+  let zoneSummary = 'ราคายังอยู่สูงกว่าโซนย่อตัว 4H';
+  if (cooldownActive) {
+    zoneSummary = `Cooldown ${formatCooldownRemaining(cooldownRemainingMs)}`;
+  } else if (nearLowerBB_4H && nearEma50_4H) {
+    zoneSummary = 'ย่อลงแตะทั้ง EMA 50 และขอบล่าง BB (4H)';
+  } else if (nearLowerBB_4H) {
+    zoneSummary = 'ย่อลงใกล้/แตะขอบล่าง BB (4H)';
+  } else if (nearEma50_4H) {
+    zoneSummary = 'ย่อลงใกล้เส้น EMA 50 (4H)';
   }
 
-  const allPassed = signal !== 'NONE';
+  const pullbackCooldown4H: FilterCheckResult = {
+    key: 'pullbackCooldown4H',
+    title: '4. โซนแนวรับ 4H & Cooldown 24 ชม.',
+    passed: pullbackPassed,
+    directionTag: pullbackPassed ? 'STRONG_MACRO_BUY' : 'NONE',
+    summary: zoneSummary,
+    detail: cooldownActive
+      ? `หน่วงเวลา ${settings.cooldownHours} ชม. หลังส่งสัญญาณรอบล่าสุด`
+      : `EMA50(4H) ${formatThaiCurrency(ema50_4H)} บ. · BB ล่าง(4H) ${formatThaiCurrency(bbLower4H)} บ.`
+  };
+
+  // 5) 1D Overbought Filter (Macro Sell Alert):
+  //    (1) 1D RSI (14) >= 78 (previous or current reached extreme overbought)
+  //    (2) RSI Current < RSI Previous (Hook Down) OR Price breaks above Upper BB (1D)
+  const isOverbought1D = rsiCurr1D >= settings.rsiSellMin1D || rsiPrev1D >= settings.rsiSellMin1D;
+  const rsiHookDown1D = rsiCurr1D < rsiPrev1D;
+  const breakUpperBB1D = currBar1D.high >= bbUpper1D || thaiGoldPrice >= bbUpper1D;
+  const macroSellConditionMet = isOverbought1D && (rsiHookDown1D || breakUpperBB1D);
+  const macroSellReady =
+    !thTime.isWeekendClosed && primeTime.passed && !sellCooldownActive && macroSellConditionMet;
+
+  let overboughtDetail = `รอ 1D RSI ≥ ${settings.rsiSellMin1D} + หักหัวลง หรือทะลุ BB บน (${formatThaiCurrency(bbUpper1D)} บ.)`;
+  if (sellCooldownActive) {
+    overboughtDetail = `Cooldown ฝั่งขาย ${formatCooldownRemaining(sellCooldownRemainingMs)}`;
+  } else if (macroSellConditionMet) {
+    overboughtDetail =
+      rsiHookDown1D && breakUpperBB1D
+        ? `Overbought รุนแรง + RSI หักหัวลง + ทะลุ BB บน 1D (${formatThaiCurrency(bbUpper1D)} บ.)`
+        : rsiHookDown1D
+        ? `Overbought รุนแรง (≥ ${settings.rsiSellMin1D}) และ RSI รายวันเริ่มหักหัวลง`
+        : `Overbought รุนแรง (≥ ${settings.rsiSellMin1D}) และราคาทะลุกรอบบน BB 1D (${formatThaiCurrency(bbUpper1D)} บ.)`;
+  } else if (isOverbought1D) {
+    overboughtDetail = `เข้าเขต Overbought ≥ ${settings.rsiSellMin1D} แล้ว · รอ RSI หักหัวลงหรือทะลุ BB บน`;
+  }
+
+  const overbought1D: FilterCheckResult = {
+    key: 'overbought1D',
+    title: `5. 1D Overbought Filter (RSI ≥ ${settings.rsiSellMin1D})`,
+    passed: macroSellConditionMet && !sellCooldownActive,
+    directionTag: macroSellConditionMet ? 'MACRO_SELL' : 'NONE',
+    summary: `RSI (1D) ${rsiPrev1D.toFixed(1)} → ${rsiCurr1D.toFixed(1)}`,
+    detail: overboughtDetail
+  };
+
+  const strongBuyReady =
+    !thTime.isWeekendClosed &&
+    primeTime.passed &&
+    macroTrend1D.passed &&
+    rsiHook4H.passed &&
+    pullbackCooldown4H.passed &&
+    !cooldownActive;
+
+  let signal: SignalDirection = 'NONE';
+  if (macroSellReady) {
+    signal = 'MACRO_SELL';
+  } else if (strongBuyReady) {
+    signal = 'STRONG_MACRO_BUY';
+  }
 
   return {
     ready: true,
-    barsCount: n,
+    bars4HCount: n4H,
+    bars1DCount: n1D,
     thailandDateKey: thTime.dateKey,
     thailandTimeText: thTime.timeText,
+    thailandDayName: thTime.dayName,
+    isWeekendClosed: thTime.isWeekendClosed,
+    weekendReason: thTime.weekendReason,
     isMorningReportWindow: thTime.isMorningReportWindow,
-    xauUsdPrice: livePrice,
+    xauUsdPrice: liveXau,
     usdThbRate,
     thaiGoldPrice,
-    ema50,
-    ema200,
-    rsiPrev,
-    rsiCurr,
-    bbUpper,
-    bbMiddle,
-    bbLower,
+    thaiGoldChange4H,
+    thaiGoldChange4HPct,
+    ema50_1D,
+    ema200_1D,
+    rsiPrev1D,
+    rsiCurr1D,
+    bbUpper1D,
+    isOverbought1D,
+    rsiHookDown1D,
+    breakUpperBB1D,
+    ema50_4H,
+    ema200_4H,
+    rsiPrev4H,
+    rsiCurr4H,
+    bbUpper4H,
+    bbMiddle4H,
+    bbLower4H,
+    nearEma50_4H,
+    nearLowerBB_4H,
+    tradePlan,
     cooldownActive,
     cooldownRemainingMs,
+    sellCooldownActive,
+    sellCooldownRemainingMs,
     filters: {
       primeTime,
-      majorTrend,
-      rsiHook,
-      bbCooldown
+      macroTrend1D,
+      rsiHook4H,
+      pullbackCooldown4H,
+      overbought1D
     },
-    allPassed,
+    allPassed: strongBuyReady,
+    macroSellReady,
     signal,
-    evaluatedBarTime: currBar.time,
-    series
+    evaluatedBarTime: currBar4H.time,
+    evaluated1DBarTime: currBar1D.time,
+    thaiCandles4H,
+    thaiCandles1D,
+    series4H,
+    series1D
   };
 }
 
@@ -388,32 +628,72 @@ export function formatThaiCurrency(amount: number): string {
   return Math.round(amount).toLocaleString('th-TH');
 }
 
-export function formatTelegramSignalMessage(params: {
-  direction: 'BUY' | 'SELL';
+export function formatTelegramTradePlanLines(evaluation: MeGoldEvaluation): string[] {
+  const { tradePlan } = evaluation;
+  const tp1Gain = Math.abs(Math.round(tradePlan.tp1DiffBaht));
+  const tp2Gain = Math.abs(Math.round(tradePlan.tp2DiffBaht));
+
+  return [
+    `🎯 <b>แผนถือรอรอบใหญ่ทำกำไรใน ME GOLD 99.99%:</b>`,
+    `• เป้าขายทำกำไร 1 (+10%): <b>${formatThaiCurrency(tradePlan.tp1Baht)} บาท</b> (+${tp1Gain.toLocaleString('th-TH')} บาท)`,
+    `• เป้าขายทำกำไร 2 (+20%): <b>${formatThaiCurrency(tradePlan.tp2Baht)} บาท</b> (+${tp2Gain.toLocaleString('th-TH')} บาท)`
+  ];
+}
+
+export function formatTelegramMacroSignalMessage(params: {
   evaluation: MeGoldEvaluation;
   settings: MeGoldSettings;
   isManualTest?: boolean;
 }): string {
-  const { direction, evaluation, settings, isManualTest = false } = params;
-  const header =
-    direction === 'BUY'
-      ? `🟢 <b>ME GOLD 96.5% — สัญญาณซื้อ (BUY)</b>`
-      : `🔴 <b>ME GOLD 96.5% — สัญญาณขาย (SELL)</b>`;
+  const { evaluation, settings, isManualTest = false } = params;
 
   return [
-    header + (isManualTest ? ' <i>[ทดสอบ]</i>' : ''),
+    `🟢 <b>ME GOLD 99.99% Macro Scanner — STRONG MACRO BUY</b>` +
+      (isManualTest ? ' <i>[ทดสอบ]</i>' : ''),
     `━━━━━━━━━━━━━━━━━━`,
-    `🏅 <b>ราคาทองไทย ME GOLD ประมาณ:</b> <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
-    `💵 <b>XAUUSD (1H):</b> $${evaluation.xauUsdPrice.toFixed(2)}`,
+    `🏅 <b>ราคาทองคำแท่ง 99.99% ประมาณ:</b> <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
+    `💵 <b>XAUUSD Spot:</b> $${evaluation.xauUsdPrice.toFixed(2)}`,
     `💱 <b>USD/THB:</b> ${evaluation.usdThbRate.toFixed(3)} บาท (ตัวคูณ ${settings.multiplier})`,
     `━━━━━━━━━━━━━━━━━━`,
-    `📊 <b>ตัวกรอง 4 ชั้น (Timeframe 1H):</b>`,
-    `• Prime Time: ${evaluation.filters.primeTime.passed ? 'PASS' : 'BLOCK'} (${evaluation.thailandTimeText} น.)`,
-    `• Major Trend: ${evaluation.filters.majorTrend.passed ? 'PASS' : 'BLOCK'} (EMA50 ${evaluation.ema50.toFixed(2)} / EMA200 ${evaluation.ema200.toFixed(2)})`,
-    `• RSI (14) Hook: ${evaluation.rsiPrev.toFixed(1)} → ${evaluation.rsiCurr.toFixed(1)}`,
-    `• BB (20,2): ล่าง $${evaluation.bbLower.toFixed(2)} | บน $${evaluation.bbUpper.toFixed(2)}`,
+    `📊 <b>ตัวกรองเทรนด์มหภาค (1D + 4H กราฟบาท 99.99%):</b>`,
+    `• เทรนด์รายวัน 1D: ${evaluation.filters.macroTrend1D.passed ? 'PASS' : 'BLOCK'} (EMA50 ${formatThaiCurrency(evaluation.ema50_1D)} / EMA200 ${formatThaiCurrency(evaluation.ema200_1D)} บ.)`,
+    `• จังหวะย่อ 4H RSI (14): ${evaluation.rsiPrev4H.toFixed(1)} → ${evaluation.rsiCurr4H.toFixed(1)} (เกณฑ์ ≤ ${settings.rsiBuyMax} หักขึ้น)`,
+    `• โซนแนวรับ 4H: EMA50 ${formatThaiCurrency(evaluation.ema50_4H)} บ. | BB ล่าง ${formatThaiCurrency(evaluation.bbLower4H)} บ.`,
+    `━━━━━━━━━━━━━━━━━━`,
+    ...formatTelegramTradePlanLines(evaluation),
     `━━━━━━━━━━━━━━━━━━`,
     `⏳ <i>ระบบเริ่ม Cooldown ${settings.cooldownHours} ชั่วโมงหลังแจ้งเตือนนี้</i>`
+  ].join('\n');
+}
+
+export function formatTelegramMacroSellMessage(params: {
+  evaluation: MeGoldEvaluation;
+  settings: MeGoldSettings;
+  isManualTest?: boolean;
+}): string {
+  const { evaluation, settings, isManualTest = false } = params;
+  const triggerReasons: string[] = [];
+  if (evaluation.rsiHookDown1D) triggerReasons.push('RSI รายวันหักหัวลง');
+  if (evaluation.breakUpperBB1D) triggerReasons.push('ราคาทะลุกรอบบน BB (1D)');
+  const triggerText =
+    triggerReasons.length > 0 ? triggerReasons.join(' + ') : 'เฝ้าระวังโซน Overbought 1D';
+
+  return [
+    `🔴 <b>สัญญาณขายทำกำไรรอบใหญ่ (ME GOLD 99.99% - 1D Overbought)</b>` +
+      (isManualTest ? ' <i>[ทดสอบ]</i>' : ''),
+    `━━━━━━━━━━━━━━━━━━`,
+    `🏅 <b>ราคาทองคำแท่ง 99.99% ประมาณ:</b> <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
+    `💵 <b>XAUUSD Spot:</b> $${evaluation.xauUsdPrice.toFixed(2)}`,
+    `💱 <b>USD/THB:</b> ${evaluation.usdThbRate.toFixed(3)} บาท (ตัวคูณ ${settings.multiplier})`,
+    `━━━━━━━━━━━━━━━━━━`,
+    `📉 <b>สถานะ Overbought ระดับรายวัน (1D):</b>`,
+    `• <b>RSI (14) รายวัน (1D):</b> <b>${evaluation.rsiPrev1D.toFixed(1)} → ${evaluation.rsiCurr1D.toFixed(1)}</b> (เกณฑ์ ≥ ${settings.rsiSellMin1D})`,
+    `• <b>กรอบบน Bollinger Bands (1D):</b> ${formatThaiCurrency(evaluation.bbUpper1D)} บาท`,
+    `• <b>เงื่อนไขชะลอตัว:</b> ${triggerText}`,
+    `━━━━━━━━━━━━━━━━━━`,
+    `👉 <b>ตลาดเข้าเขตซื้อมากเกินขีดสุดระดับรายวัน พิจารณาทยอยขายล็อกกำไรในแอป ME GOLD (50% - 100% ของพอร์ต)</b>`,
+    `━━━━━━━━━━━━━━━━━━`,
+    `⏳ <i>ระบบเริ่ม Cooldown ฝั่งขาย ${settings.cooldownHours} ชั่วโมงหลังแจ้งเตือนนี้</i>`
   ].join('\n');
 }
 
@@ -423,20 +703,23 @@ export function formatTelegramMorningReport(params: {
 }): string {
   const { evaluation, settings } = params;
   return [
-    `☀️ <b>ME GOLD 96.5% — รายงานสรุปสถานะรอบเช้า (1H)</b>`,
-    `🗓 วันที่ ${evaluation.thailandDateKey} เวลา ${evaluation.thailandTimeText} น. (UTC+7)`,
+    `☀️ <b>ME GOLD 99.99% Macro Scanner — รายงานสรุปรอบเช้า (4H & 1D)</b>`,
+    `🗓 วัน${evaluation.thailandDayName}ที่ ${evaluation.thailandDateKey} เวลา ${evaluation.thailandTimeText} น. (Asia/Bangkok)`,
     `━━━━━━━━━━━━━━━━━━`,
-    `🏅 <b>ราคาทองไทย ME GOLD ประมาณ:</b> <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
+    `🏅 <b>ราคาทองคำแท่ง 99.99% ประมาณ:</b> <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
     `💵 <b>XAUUSD Spot:</b> $${evaluation.xauUsdPrice.toFixed(2)}`,
     `💱 <b>USD/THB:</b> ${evaluation.usdThbRate.toFixed(3)} บาท (ตัวคูณ ${settings.multiplier})`,
     `━━━━━━━━━━━━━━━━━━`,
-    `🧭 <b>โครงสร้างเทรนด์ & อินดิเคเตอร์ (1H):</b>`,
-    `• แนวโน้มใหญ่: ${evaluation.filters.majorTrend.passed ? 'PASS (ขาขึ้นใหญ่)' : 'BLOCK (ยังไม่เข้าขาขึ้นใหญ่)'}`,
-    `• EMA 50: $${evaluation.ema50.toFixed(2)} | EMA 200: $${evaluation.ema200.toFixed(2)}`,
-    `• RSI (14): ${evaluation.rsiPrev.toFixed(1)} → ${evaluation.rsiCurr.toFixed(1)}`,
-    `• BB (20,2): ล่าง $${evaluation.bbLower.toFixed(2)} | กลาง $${evaluation.bbMiddle.toFixed(2)} | บน $${evaluation.bbUpper.toFixed(2)}`,
+    `🧭 <b>โครงสร้างเทรนด์มหภาค (กราฟบาท 99.99%):</b>`,
+    `• เทรนด์รายวัน 1D: ${evaluation.filters.macroTrend1D.passed ? 'PASS (ขาขึ้นแข็งแกร่ง)' : 'BLOCK (ยังไม่เข้าขาขึ้นใหญ่)'}`,
+    `• 1D EMA 50: ${formatThaiCurrency(evaluation.ema50_1D)} บ. | EMA 200: ${formatThaiCurrency(evaluation.ema200_1D)} บ.`,
+    `• 1D RSI (14) Overbought: ${evaluation.rsiPrev1D.toFixed(1)} → ${evaluation.rsiCurr1D.toFixed(1)} (เกณฑ์ขาย ≥ ${settings.rsiSellMin1D})`,
+    `• 4H RSI (14): ${evaluation.rsiPrev4H.toFixed(1)} → ${evaluation.rsiCurr4H.toFixed(1)}`,
+    `• 4H EMA 50: ${formatThaiCurrency(evaluation.ema50_4H)} บ. | BB ล่าง: ${formatThaiCurrency(evaluation.bbLower4H)} บ.`,
     `━━━━━━━━━━━━━━━━━━`,
-    `✅ <i>ระบบสแกนอัตโนมัติพร้อมทำงานช่วง ${formatMinutesToHHMM(settings.primeStartMinutes)} - ${formatMinutesToHHMM(settings.primeEndMinutes)} น.</i>`
+    ...formatTelegramTradePlanLines(evaluation),
+    `━━━━━━━━━━━━━━━━━━`,
+    `✅ <i>ระบบสแกนเทรนด์ใหญ่ทำงานช่วง ${formatMinutesToHHMM(settings.primeStartMinutes)} - ${formatMinutesToHHMM(settings.primeEndMinutes)} น. (จันทร์–ศุกร์)</i>`
   ].join('\n');
 }
 
@@ -446,17 +729,22 @@ export function formatTelegramTestMessage(params: {
 }): string {
   const { evaluation, settings } = params;
   return [
-    `🔔 <b>ทดสอบการเชื่อมต่อ Telegram — ME GOLD 96.5% Scanner (1H)</b>`,
+    `🔔 <b>ทดสอบการเชื่อมต่อ Telegram — ME GOLD 99.99% Macro Scanner (4H & 1D)</b>`,
     `━━━━━━━━━━━━━━━━━━`,
-    `🏅 ราคาทองไทยประมาณ: <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
+    `🏅 ราคาทองคำแท่ง 99.99% ประมาณ: <b>${formatThaiCurrency(evaluation.thaiGoldPrice)} บาท</b>`,
     `💵 XAUUSD: $${evaluation.xauUsdPrice.toFixed(2)} | USD/THB: ${evaluation.usdThbRate.toFixed(3)}`,
-    `📐 ตัวคูณสูตร: ${settings.multiplier}`,
-    `🕒 เวลาไทย: ${evaluation.thailandDateKey} ${evaluation.thailandTimeText} น.`,
+    `📐 ตัวคูณสูตร 99.99%: ${settings.multiplier}`,
+    `📊 RSI รายวัน (1D): ${evaluation.rsiPrev1D.toFixed(1)} → ${evaluation.rsiCurr1D.toFixed(1)} (เกณฑ์ขายรอบใหญ่ ≥ ${settings.rsiSellMin1D})`,
+    `🕒 เวลาไทย: วัน${evaluation.thailandDayName} ${evaluation.thailandDateKey} ${evaluation.thailandTimeText} น.`,
+    ...(evaluation.isWeekendClosed ? [`⏸ สถานะตลาด: ${evaluation.weekendReason}`] : []),
+    `━━━━━━━━━━━━━━━━━━`,
+    ...formatTelegramTradePlanLines(evaluation),
+    `━━━━━━━━━━━━━━━━━━`,
     `✅ การเชื่อมต่อ Bot Token และ Chat ID ใช้งานได้ปกติ`
   ].join('\n');
 }
 
-export function playSignalChime(type: 'BUY' | 'SELL' | 'INFO') {
+export function playSignalChime(type: 'STRONG_MACRO_BUY' | 'MACRO_SELL' | 'INFO') {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
@@ -468,12 +756,12 @@ export function playSignalChime(type: 'BUY' | 'SELL' | 'INFO') {
 
     const now = ctx.currentTime;
     osc.type = 'sine';
-    if (type === 'BUY') {
+    if (type === 'STRONG_MACRO_BUY') {
       osc.frequency.setValueAtTime(660, now);
       osc.frequency.setValueAtTime(880, now + 0.12);
-    } else if (type === 'SELL') {
-      osc.frequency.setValueAtTime(780, now);
-      osc.frequency.setValueAtTime(520, now + 0.12);
+    } else if (type === 'MACRO_SELL') {
+      osc.frequency.setValueAtTime(784, now);
+      osc.frequency.setValueAtTime(523, now + 0.14);
     } else {
       osc.frequency.setValueAtTime(587, now);
     }

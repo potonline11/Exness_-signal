@@ -1,26 +1,31 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Candle, MeGoldEvaluation, MeGoldSettings } from '../types/trading';
-import { calculateMeGoldBahtPrice, formatThaiCurrency } from '../utils/meGoldEngine';
+import { formatThaiCurrency } from '../utils/meGoldEngine';
 
 interface TradingChartProps {
-  candles: Candle[];
+  candles4H: Candle[];
+  candles1D: Candle[];
   evaluation: MeGoldEvaluation;
   settings: MeGoldSettings;
   isLoading: boolean;
 }
 
+type ChartTimeframe = '4H' | '1D';
 type VisibleCount = 60 | 90 | 140 | 200;
 
 export const TradingChart: React.FC<TradingChartProps> = ({
-  candles,
+  candles4H,
+  candles1D,
   evaluation,
   settings,
   isLoading
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [timeframe, setTimeframe] = useState<ChartTimeframe>('4H');
   const [visibleCount, setVisibleCount] = useState<VisibleCount>(90);
   const [showEma50, setShowEma50] = useState<boolean>(true);
+  const [showTargets, setShowTargets] = useState<boolean>(true);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [dimensions, setDimensions] = useState({ width: 800, height: 420 });
 
@@ -38,13 +43,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const totalLen = candles.length;
+  const thaiCandles = timeframe === '4H' ? evaluation.thaiCandles4H : evaluation.thaiCandles1D;
+  const xauCandles = timeframe === '4H' ? candles4H : candles1D;
+  const activeSeries = timeframe === '4H' ? evaluation.series4H : evaluation.series1D;
+
+  const totalLen = thaiCandles.length;
   const startIdx = Math.max(0, totalLen - visibleCount);
-  const sliceCandles = candles.slice(startIdx);
-  const sliceEma200 = evaluation.series.ema200.slice(startIdx);
-  const sliceEma50 = evaluation.series.ema50.slice(startIdx);
-  const sliceBB = evaluation.series.bb.slice(startIdx);
-  const sliceRsi = evaluation.series.rsi.slice(startIdx);
+  const sliceCandles = thaiCandles.slice(startIdx);
+  const sliceXauCandles = xauCandles.slice(startIdx);
+  const sliceEma200 = activeSeries.ema200.slice(startIdx);
+  const sliceEma50 = activeSeries.ema50.slice(startIdx);
+  const sliceBB = activeSeries.bb.slice(startIdx);
+  const sliceRsi = activeSeries.rsi.slice(startIdx);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -60,18 +70,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // Background
     ctx.fillStyle = '#0d131f';
     ctx.fillRect(0, 0, width, height);
 
     const padLeft = 14;
-    const padRight = 72;
+    const padRight = 88;
     const padTop = 20;
     const padBottom = 30;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
 
-    // Determine Y-axis min/max across candles, EMA200, EMA50, and BB
+    // Determine Y-axis min/max in Thai Baht across candles, EMA200, BB, and TP1 (+10%) / TP2 (+20%)
     let minP = Infinity;
     let maxP = -Infinity;
     for (let i = 0; i < sliceCandles.length; i++) {
@@ -88,6 +97,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (bb.lower !== null && bb.lower < minP) minP = bb.lower;
     }
 
+    if (showTargets && evaluation.ready) {
+      const { tp1Baht, tp2Baht } = evaluation.tradePlan;
+      if (tp1Baht > 0) maxP = Math.max(maxP, tp1Baht);
+      if (tp2Baht > 0) maxP = Math.max(maxP, tp2Baht);
+    }
+
     if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) {
       ctx.restore();
       return;
@@ -101,7 +116,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const stepX = plotW / Math.max(sliceCandles.length, 1);
     const idxToX = (i: number) => padLeft + i * stepX + stepX / 2;
 
-    // Horizontal gridlines & Y-axis labels
+    // Horizontal gridlines & Y-axis labels (THB)
     const gridSteps = 6;
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
     ctx.lineWidth = 1;
@@ -117,7 +132,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ctx.moveTo(padLeft, y);
       ctx.lineTo(width - padRight, y);
       ctx.stroke();
-      ctx.fillText(priceVal.toFixed(1), width - padRight + 8, y + 4);
+      ctx.fillText(formatThaiCurrency(priceVal), width - padRight + 8, y + 4);
     }
 
     // Bollinger Bands shaded area (20, 2)
@@ -146,7 +161,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ctx.fillStyle = 'rgba(167, 139, 250, 0.08)';
       ctx.fill();
 
-      // Upper & Lower BB lines
       const drawBBLine = (key: 'upper' | 'lower' | 'middle', color: string, dashed: boolean) => {
         ctx.save();
         ctx.strokeStyle = color;
@@ -175,7 +189,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       drawBBLine('lower', 'rgba(167, 139, 250, 0.78)', false);
     }
 
-    // Candlesticks
+    // Candlesticks (ME GOLD 99.99% THB)
     const candleW = Math.max(2, Math.min(11, stepX * 0.66));
     for (let i = 0; i < sliceCandles.length; i++) {
       const c = sliceCandles[i];
@@ -200,10 +214,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ctx.fillRect(x - candleW / 2, bodyTop, candleW, bodyH);
     }
 
-    // EMA 50 line (optional subtle sky blue)
+    // EMA 50 line (sky blue)
     if (showEma50) {
       ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
       let started = false;
       for (let i = 0; i < sliceEma50.length; i++) {
@@ -221,7 +235,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ctx.stroke();
     }
 
-    // EMA 200 line (required bright orange #f97316)
+    // EMA 200 line (orange)
     ctx.strokeStyle = '#f97316';
     ctx.lineWidth = 2.2;
     ctx.beginPath();
@@ -240,11 +254,83 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     ctx.stroke();
 
-    // Live spot reference line
-    if (evaluation.xauUsdPrice > 0) {
-      const yLive = priceToY(evaluation.xauUsdPrice);
+    // TP1 (+10%) & TP2 (+20%) Green Dashed Target Lines ONLY (NO Stop Loss)
+    if (showTargets && evaluation.ready) {
+      const { tp1Baht, tp2Baht, tp1DiffBaht, tp2DiffBaht } = evaluation.tradePlan;
+      const levels = [
+        {
+          price: tp2Baht,
+          label: `TP2 (+20%) ${formatThaiCurrency(tp2Baht)} บ. (+${Math.abs(tp2DiffBaht).toLocaleString('th-TH')})`,
+          tag: 'TP2',
+          lineColor: 'rgba(34, 197, 94, 0.92)',
+          badgeBg: '#16a34a',
+          textColor: '#ecfdf5',
+          dash: [6, 4]
+        },
+        {
+          price: tp1Baht,
+          label: `TP1 (+10%) ${formatThaiCurrency(tp1Baht)} บ. (+${Math.abs(tp1DiffBaht).toLocaleString('th-TH')})`,
+          tag: 'TP1',
+          lineColor: 'rgba(16, 185, 129, 0.88)',
+          badgeBg: '#059669',
+          textColor: '#ecfdf5',
+          dash: [4, 4]
+        }
+      ].filter(lvl => lvl.price > 0);
+
+      const usedLabelYs: number[] = [];
+
+      for (const lvl of levels) {
+        const yRaw = priceToY(lvl.price);
+        if (yRaw < padTop - 4 || yRaw > height - padBottom + 4) continue;
+
+        ctx.save();
+        ctx.strokeStyle = lvl.lineColor;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash(lvl.dash);
+        ctx.beginPath();
+        ctx.moveTo(padLeft, yRaw);
+        ctx.lineTo(width - padRight, yRaw);
+        ctx.stroke();
+        ctx.restore();
+
+        let labelY = yRaw - 6;
+        if (labelY < padTop + 12) labelY = yRaw + 14;
+        for (const prevY of usedLabelYs) {
+          if (Math.abs(labelY - prevY) < 17) {
+            labelY = prevY + 17;
+          }
+        }
+        usedLabelYs.push(labelY);
+
+        ctx.save();
+        ctx.font = 'bold 10.5px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(lvl.label).width;
+        const boxX = padLeft + 6;
+        const boxY = labelY - 11;
+        ctx.fillStyle = 'rgba(11, 15, 23, 0.9)';
+        ctx.fillRect(boxX - 4, boxY, tw + 8, 15);
+        ctx.strokeStyle = lvl.lineColor;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(boxX - 4, boxY, tw + 8, 15);
+        ctx.fillStyle = lvl.textColor;
+        ctx.textAlign = 'left';
+        ctx.fillText(lvl.label, boxX, labelY);
+
+        ctx.fillStyle = lvl.badgeBg;
+        ctx.fillRect(width - padRight + 2, yRaw - 8, padRight - 6, 16);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
+        ctx.fillText(`${lvl.tag} ${formatThaiCurrency(lvl.price)}`, width - padRight + 5, yRaw + 3.5);
+        ctx.restore();
+      }
+    }
+
+    // Live Thai Gold 99.99% price reference line
+    if (evaluation.thaiGoldPrice > 0) {
+      const yLive = priceToY(evaluation.thaiGoldPrice);
       ctx.save();
-      ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.8)';
       ctx.setLineDash([3, 3]);
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -256,8 +342,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ctx.fillStyle = '#f59e0b';
       ctx.fillRect(width - padRight + 2, yLive - 9, padRight - 6, 18);
       ctx.fillStyle = '#0b0f17';
-      ctx.font = 'bold 11px "JetBrains Mono", monospace';
-      ctx.fillText(evaluation.xauUsdPrice.toFixed(1), width - padRight + 6, yLive + 4);
+      ctx.font = 'bold 10.5px "JetBrains Mono", monospace';
+      ctx.fillText(formatThaiCurrency(evaluation.thaiGoldPrice), width - padRight + 6, yLive + 4);
     }
 
     // X-axis Thailand timestamps
@@ -269,8 +355,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const thDate = new Date(sliceCandles[i].time + 7 * 3600 * 1000);
       const dd = String(thDate.getUTCDate()).padStart(2, '0');
       const mm = String(thDate.getUTCMonth() + 1).padStart(2, '0');
+      const yy = String(thDate.getUTCFullYear()).slice(-2);
       const hh = String(thDate.getUTCHours()).padStart(2, '0');
-      ctx.fillText(`${dd}/${mm} ${hh}:00`, idxToX(i), height - 9);
+      const txt = timeframe === '1D' ? `${dd}/${mm}/${yy}` : `${dd}/${mm} ${hh}:00`;
+      ctx.fillText(txt, idxToX(i), height - 9);
     }
 
     // Hover crosshair
@@ -290,13 +378,26 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
 
     ctx.restore();
-  }, [sliceCandles, sliceEma200, sliceEma50, sliceBB, showEma50, dimensions, hoverIdx, evaluation.xauUsdPrice]);
+  }, [
+    sliceCandles,
+    sliceEma200,
+    sliceEma50,
+    sliceBB,
+    showEma50,
+    showTargets,
+    timeframe,
+    dimensions,
+    hoverIdx,
+    evaluation.thaiGoldPrice,
+    evaluation.ready,
+    evaluation.tradePlan
+  ]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const padLeft = 14;
-    const padRight = 72;
+    const padRight = 88;
     const plotW = dimensions.width - padLeft - padRight;
     if (x < padLeft || x > dimensions.width - padRight || sliceCandles.length === 0) {
       setHoverIdx(null);
@@ -314,39 +415,84 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ? hoverIdx
       : sliceCandles.length - 1;
   const activeBar = sliceCandles[activeIdx];
+  const activeXauBar = sliceXauCandles[activeIdx];
   const activeEma200 = sliceEma200[activeIdx];
   const activeEma50 = sliceEma50[activeIdx];
   const activeBB = sliceBB[activeIdx];
   const activeRsi = sliceRsi[activeIdx];
 
-  const activeThaiGold = activeBar
-    ? calculateMeGoldBahtPrice(activeBar.close, evaluation.usdThbRate, settings.multiplier)
-    : 0;
-
   return (
     <div className="bg-[#111827] border border-slate-800 rounded-xl flex flex-col h-full overflow-hidden">
       {/* Header Toolbar */}
       <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-          <h2 className="text-sm font-semibold text-white whitespace-nowrap">
-            กราฟแท่งเทียน XAUUSD (1H)
-          </h2>
-          <div className="flex items-center gap-3 text-xs font-mono-numbers">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-white whitespace-nowrap">
+              กราฟทองคำแท่ง 99.99% (บาท)
+            </h2>
+            <div className="flex items-center bg-[#0b0f17] border border-slate-800 rounded-md p-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTimeframe('4H');
+                  setHoverIdx(null);
+                }}
+                className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                  timeframe === '4H'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                4H (เข้าซื้อ)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTimeframe('1D');
+                  setHoverIdx(null);
+                }}
+                className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                  timeframe === '1D'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                1D (เทรนด์ใหญ่)
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono-numbers">
             <span className="text-orange-400 font-medium">
-              — EMA 200 {activeEma200 ? `$${activeEma200.toFixed(2)}` : '--'}
+              — EMA 200 {activeEma200 ? formatThaiCurrency(activeEma200) : '--'}
             </span>
             {showEma50 && (
               <span className="text-sky-400 font-medium">
-                — EMA 50 {activeEma50 ? `$${activeEma50.toFixed(2)}` : '--'}
+                — EMA 50 {activeEma50 ? formatThaiCurrency(activeEma50) : '--'}
               </span>
             )}
             <span className="text-violet-400 font-medium">
               BB({settings.bbPeriod},{settings.bbStdDev})
             </span>
+            {showTargets && evaluation.ready && (
+              <span className="text-emerald-400 font-medium">--- TP1 (+10%) / TP2 (+20%)</span>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowTargets(v => !v)}
+            className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+              showTargets
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                : 'bg-[#0b0f17] border-slate-700 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            TP +10%/+20%
+          </button>
+
           <button
             type="button"
             onClick={() => setShowEma50(v => !v)}
@@ -371,39 +517,50 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {cnt}H
+                {cnt}
               </button>
             ))}
           </div>
         </div>
       </div>
 
-      {/* Live OHLC + Indicator Inspection Bar */}
+      {/* Live OHLC (THB) + XAU/FX Inspection Bar */}
       {activeBar && (
         <div className="px-4 py-2 bg-[#0d131f] border-b border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-numbers text-slate-300">
           <span className="text-slate-400">
+            [{timeframe}]{' '}
             {(() => {
               const d = new Date(activeBar.time + 7 * 3600 * 1000);
-              return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')} ${String(d.getUTCHours()).padStart(2, '0')}:00 น.`;
+              const dd = String(d.getUTCDate()).padStart(2, '0');
+              const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+              const yyyy = d.getUTCFullYear();
+              const hh = String(d.getUTCHours()).padStart(2, '0');
+              return timeframe === '1D' ? `${dd}/${mm}/${yyyy}` : `${dd}/${mm} ${hh}:00 น.`;
             })()}
           </span>
-          <span>O {activeBar.open.toFixed(2)}</span>
-          <span>H {activeBar.high.toFixed(2)}</span>
-          <span>L {activeBar.low.toFixed(2)}</span>
-          <span className={activeBar.close >= activeBar.open ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-            C {activeBar.close.toFixed(2)}
+          <span>O {formatThaiCurrency(activeBar.open)}</span>
+          <span>H {formatThaiCurrency(activeBar.high)}</span>
+          <span>L {formatThaiCurrency(activeBar.low)}</span>
+          <span
+            className={
+              activeBar.close >= activeBar.open
+                ? 'text-emerald-400 font-semibold'
+                : 'text-rose-400 font-semibold'
+            }
+          >
+            C {formatThaiCurrency(activeBar.close)} บ.
           </span>
-          <span className="text-amber-300">
-            ≈ {formatThaiCurrency(activeThaiGold)} บ.
-          </span>
-          {activeBB?.upper !== null && activeBB?.lower !== null && (
-            <span className="text-violet-300">
-              BB {activeBB.lower.toFixed(1)}–{activeBB.upper.toFixed(1)}
+          {activeXauBar && (
+            <span className="text-amber-300">
+              XAU ${activeXauBar.close.toFixed(1)} · FX {(activeBar.usdThb ?? evaluation.usdThbRate).toFixed(2)}
             </span>
           )}
-          {activeRsi !== null && (
-            <span className="text-slate-200">RSI {activeRsi.toFixed(1)}</span>
+          {activeBB?.upper !== null && activeBB?.lower !== null && (
+            <span className="text-violet-300">
+              BB {formatThaiCurrency(activeBB.lower)}–{formatThaiCurrency(activeBB.upper)}
+            </span>
           )}
+          {activeRsi !== null && <span className="text-slate-200">RSI {activeRsi.toFixed(1)}</span>}
         </div>
       )}
 
@@ -411,7 +568,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       <div ref={containerRef} className="relative flex-1 min-h-[380px] w-full">
         {isLoading && sliceCandles.length === 0 ? (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400">
-            กำลังดึงข้อมูลแท่งเทียน XAUUSD 1H ย้อนหลัง 250+ แท่ง...
+            กำลังโหลดข้อมูลกราฟทองคำแท่ง 99.99% ระดับ 4H และ 1D...
           </div>
         ) : (
           <canvas

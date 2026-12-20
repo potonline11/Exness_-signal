@@ -36,9 +36,9 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
     <section className="space-y-4">
       <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-lg font-bold text-white">ตั้งค่าตัวกรอง 4 ชั้นและสูตรคำนวณ ME GOLD</h1>
+          <h1 className="text-lg font-bold text-white">ตั้งค่าตัวกรองเทรนด์มหภาค ME GOLD 99.99% (4H & 1D)</h1>
           <p className="text-xs text-slate-400 mt-1">
-            ปรับจูนค่าตัวคูณราคาทองไทย 96.5%, ช่วงเวลา Prime Time (UTC+7), เกณฑ์ RSI Hook, Bollinger Bands และเวลา Cooldown
+            ปรับจูนค่าตัวคูณทองคำแท่ง 99.99% (0.4901), เวลา Prime Time (Asia/Bangkok), เกณฑ์ 4H RSI Hook Up, Bollinger Bands และ Cooldown 24 ชม.
           </p>
         </div>
 
@@ -48,7 +48,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
           className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-200 bg-[#0b0f17] hover:bg-slate-800 border border-slate-700 rounded-lg transition-colors whitespace-nowrap self-start sm:self-auto cursor-pointer"
         >
           <RotateCcw className="w-3.5 h-3.5" />
-          <span>คืนค่ามาตรฐาน ME GOLD 1H</span>
+          <span>คืนค่ามาตรฐาน Macro 99.99%</span>
         </button>
       </div>
 
@@ -56,17 +56,17 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
         {/* Formula & Prime Time */}
         <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold text-amber-400">
-            สูตรราคาทองไทย 96.5% & Prime Time Filter
+            สูตรทองคำแท่ง 99.99% & Prime Time / Weekend Filter
           </h2>
 
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-4">
               <div>
                 <label htmlFor="cfg-multiplier" className="text-sm font-medium text-slate-200 block">
-                  ตัวคูณสูตรทองแท่ง 96.5%
+                  ตัวคูณสูตรทองคำแท่ง 99.99%
                 </label>
                 <p className="text-xs text-slate-400">
-                  XAUUSD × USD/THB × ตัวคูณ (ค่ามาตรฐาน {DEFAULT_MEGOLD_SETTINGS.multiplier})
+                  15.244g ÷ 31.1035g = {DEFAULT_MEGOLD_SETTINGS.multiplier} (XAUUSD × USD/THB × ตัวคูณ)
                 </p>
               </div>
               <input
@@ -84,7 +84,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
             <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
               <div>
                 <label htmlFor="cfg-prime-start" className="text-xs font-medium text-slate-300 block mb-1.5">
-                  เวลาเริ่ม Prime Time (ไทย UTC+7)
+                  เวลาเริ่ม Prime Time (Asia/Bangkok)
                 </label>
                 <input
                   id="cfg-prime-start"
@@ -104,7 +104,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
 
               <div>
                 <label htmlFor="cfg-prime-end" className="text-xs font-medium text-slate-300 block mb-1.5">
-                  เวลาสิ้นสุด Prime Time (ไทย UTC+7)
+                  เวลาสิ้นสุด Prime Time (Asia/Bangkok)
                 </label>
                 <input
                   id="cfg-prime-end"
@@ -123,15 +123,15 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
             <div className="flex items-center justify-between pt-3 border-t border-slate-800/80">
               <div>
                 <p className="text-sm font-medium text-slate-200">ระยะเวลา Cooldown หลังแจ้งเตือน (ชั่วโมง)</p>
-                <p className="text-xs text-slate-400">ป้องกันการส่งสัญญาณซ้ำถี่เกินไป (มาตรฐาน 4 ชม.)</p>
+                <p className="text-xs text-slate-400">มาตรฐาน 24 ชม. เพื่อไม่ให้แจ้งเตือนซ้ำซากในรอบเดียวกัน</p>
               </div>
               <input
                 type="number"
                 step="1"
                 min="0"
-                max="24"
+                max="168"
                 value={settings.cooldownHours}
-                onChange={e => numChange('cooldownHours', e.target.value, 0, 24)}
+                onChange={e => numChange('cooldownHours', e.target.value, 0, 168)}
                 className="w-24 px-3 py-2 text-right text-sm font-mono-numbers font-semibold bg-[#0b0f17] border border-slate-700 focus:border-amber-400 rounded-lg text-white focus:outline-none"
               />
             </div>
@@ -145,7 +145,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
                 )}
                 <div>
                   <p className="text-sm font-medium text-slate-200">เสียงแจ้งเตือนบนเบราว์เซอร์</p>
-                  <p className="text-xs text-slate-400">ส่งเสียงสั้นๆ เมื่อตรวจพบสัญญาณ BUY/SELL</p>
+                  <p className="text-xs text-slate-400">ส่งเสียงสั้นๆ เมื่อพบสัญญาณ STRONG MACRO BUY</p>
                 </div>
               </div>
               <button
@@ -170,13 +170,13 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
         {/* Technical Indicator Settings */}
         <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold text-amber-400">
-            พารามิเตอร์อินดิเคเตอร์ (Timeframe 1H)
+            พารามิเตอร์อินดิเคเตอร์ Macro Trend (1D & 4H)
           </h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="cfg-ema50" className="text-xs font-medium text-slate-300 block mb-1.5">
-                EMA Fast (Major Trend)
+                EMA Fast (1D เทรนด์ & 4H แนวรับ)
               </label>
               <input
                 id="cfg-ema50"
@@ -191,7 +191,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
 
             <div>
               <label htmlFor="cfg-ema200" className="text-xs font-medium text-slate-300 block mb-1.5">
-                EMA Slow (เส้นสีส้ม)
+                EMA Slow (เส้นสีส้ม 1D/4H)
               </label>
               <input
                 id="cfg-ema200"
@@ -206,37 +206,37 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
 
             <div>
               <label htmlFor="cfg-rsi-buy" className="text-xs font-medium text-slate-300 block mb-1.5">
-                เกณฑ์ RSI BUY (แท่งก่อน ≤)
+                เกณฑ์ 4H RSI ย่อตัว (แท่งก่อน ≤)
               </label>
               <input
                 id="cfg-rsi-buy"
                 type="number"
-                min="10"
-                max="50"
+                min="15"
+                max="55"
                 value={settings.rsiBuyMax}
-                onChange={e => numChange('rsiBuyMax', e.target.value, 10, 50)}
+                onChange={e => numChange('rsiBuyMax', e.target.value, 15, 55)}
                 className="w-full px-3 py-2 text-sm font-mono-numbers bg-[#0b0f17] border border-slate-700 focus:border-emerald-400 rounded-lg text-emerald-300 focus:outline-none"
               />
             </div>
 
             <div>
-              <label htmlFor="cfg-rsi-sell" className="text-xs font-medium text-slate-300 block mb-1.5">
-                เกณฑ์ RSI SELL (แท่งก่อน ≥)
+              <label htmlFor="cfg-rsi-sell-1d" className="text-xs font-medium text-slate-300 block mb-1.5">
+                เกณฑ์ 1D Overbought ขายรอบใหญ่ (RSI ≥)
               </label>
               <input
-                id="cfg-rsi-sell"
+                id="cfg-rsi-sell-1d"
                 type="number"
-                min="50"
-                max="90"
-                value={settings.rsiSellMin}
-                onChange={e => numChange('rsiSellMin', e.target.value, 50, 90)}
+                min="65"
+                max="92"
+                value={settings.rsiSellMin1D}
+                onChange={e => numChange('rsiSellMin1D', e.target.value, 65, 92)}
                 className="w-full px-3 py-2 text-sm font-mono-numbers bg-[#0b0f17] border border-slate-700 focus:border-rose-400 rounded-lg text-rose-300 focus:outline-none"
               />
             </div>
 
             <div>
               <label htmlFor="cfg-bb-period" className="text-xs font-medium text-slate-300 block mb-1.5">
-                Bollinger Bands Period
+                Bollinger Bands Period (4H)
               </label>
               <input
                 id="cfg-bb-period"
@@ -251,7 +251,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
 
             <div>
               <label htmlFor="cfg-bb-std" className="text-xs font-medium text-slate-300 block mb-1.5">
-                Bollinger Bands StdDev
+                Bollinger Bands StdDev (4H)
               </label>
               <input
                 id="cfg-bb-std"
@@ -267,7 +267,7 @@ export const ScannerSettingsView: React.FC<ScannerSettingsViewProps> = ({
           </div>
 
           <p className="text-xs text-slate-400 pt-2 border-t border-slate-800/80 leading-relaxed">
-            ระบบคำนวณตัวกรอง 4 ชั้นบนกราฟ XAUUSD ราย 1 ชั่วโมง (ดึงข้อมูลย้อนหลัง 300 แท่ง) และอัปเดตอัตโนมัติทุก 1 นาที
+            ระบบจับเทรนด์ใหญ่ระดับมหภาค (1D EMA50 &gt; EMA200) คู่กับจังหวะย่อตัว 4H เพื่อถือทำกำไรรอบใหญ่ +10% และ +20% โดยไม่กำหนด Stop Loss และหยุดแจ้งเตือนอัตโนมัติในวันเสาร์–อาทิตย์รวมถึงวันจันทร์ก่อน 09:30 น.
           </p>
         </div>
       </div>

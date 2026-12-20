@@ -34,7 +34,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           onClick={() => setActiveTab('terminal')}
           className="text-base sm:text-lg font-bold tracking-tight text-amber-400 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
-          ME GOLD 96.5% Scanner
+          ME GOLD 99.99% Macro
         </button>
 
         {/* Zone 2: Clean single-line text navigation */}

@@ -11,14 +11,16 @@ import type {
 } from './types/trading';
 import {
   DEFAULT_MEGOLD_SETTINGS,
-  evaluateMeGold1H,
+  evaluateMeGoldMacro,
+  formatTelegramMacroSellMessage,
+  formatTelegramMacroSignalMessage,
   formatTelegramMorningReport,
-  formatTelegramSignalMessage,
   formatTelegramTestMessage,
   playSignalChime
 } from './utils/meGoldEngine';
 import { Navbar, type AppTab } from './components/Navbar';
 import { PriceSummaryCards } from './components/PriceSummaryCards';
+import { TradePlanCards } from './components/TradePlanCards';
 import { FourLayerFilters } from './components/FourLayerFilters';
 import { TradingChart } from './components/TradingChart';
 import { SignalAutomationPanel } from './components/SignalAutomationPanel';
@@ -26,21 +28,42 @@ import { TradeLogView } from './components/TradeLogView';
 import { ScannerSettingsView } from './components/ScannerSettingsView';
 import { TelegramNotifyModal } from './components/TelegramNotifyModal';
 
-const STORAGE_SETTINGS_KEY = 'megold_1h_settings_v1';
-const STORAGE_LOGS_KEY = 'megold_1h_trade_logs_v1';
-const STORAGE_LAST_ALERT_KEY = 'megold_1h_last_alert_at_v1';
-const STORAGE_MORNING_DATE_KEY = 'megold_1h_last_morning_date_v1';
+const STORAGE_SETTINGS_KEY = 'megold_9999_macro_settings_v3';
+const LEGACY_SETTINGS_KEYS = ['megold_9999_1h_settings_v2', 'megold_1h_settings_v1'];
+const STORAGE_LOGS_KEY = 'megold_9999_macro_logs_v3';
+const STORAGE_LAST_ALERT_KEY = 'megold_9999_macro_last_alert_at_v3';
+const STORAGE_LAST_SELL_ALERT_KEY = 'megold_9999_macro_last_sell_alert_at_v3';
+const STORAGE_MORNING_DATE_KEY = 'megold_9999_macro_last_morning_date_v3';
 const REFRESH_INTERVAL_SEC = 60;
 
 function loadStoredSettings(): MeGoldSettings {
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
-    if (!raw) return { ...DEFAULT_MEGOLD_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<MeGoldSettings>;
-    return {
-      ...DEFAULT_MEGOLD_SETTINGS,
-      ...parsed
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<MeGoldSettings>;
+      return {
+        ...DEFAULT_MEGOLD_SETTINGS,
+        ...parsed
+      };
+    }
+    // Migrate user's saved Chat ID & automation toggles from earlier versions while adopting Macro defaults
+    for (const key of LEGACY_SETTINGS_KEYS) {
+      const legacyRaw = localStorage.getItem(key);
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw) as Partial<MeGoldSettings>;
+        return {
+          ...DEFAULT_MEGOLD_SETTINGS,
+          telegramChatId: legacy.telegramChatId || '',
+          autoScanEnabled: legacy.autoScanEnabled ?? DEFAULT_MEGOLD_SETTINGS.autoScanEnabled,
+          autoTelegramEnabled:
+            legacy.autoTelegramEnabled ?? DEFAULT_MEGOLD_SETTINGS.autoTelegramEnabled,
+          autoMorningReportEnabled:
+            legacy.autoMorningReportEnabled ?? DEFAULT_MEGOLD_SETTINGS.autoMorningReportEnabled,
+          soundEnabled: legacy.soundEnabled ?? DEFAULT_MEGOLD_SETTINGS.soundEnabled
+        };
+      }
+    }
+    return { ...DEFAULT_MEGOLD_SETTINGS };
   } catch {
     return { ...DEFAULT_MEGOLD_SETTINGS };
   }
@@ -81,11 +104,15 @@ export function App() {
   const [lastSignalAlertAt, setLastSignalAlertAt] = useState<number>(() =>
     loadStoredNumber(STORAGE_LAST_ALERT_KEY)
   );
+  const [lastSellSignalAlertAt, setLastSellSignalAlertAt] = useState<number>(() =>
+    loadStoredNumber(STORAGE_LAST_SELL_ALERT_KEY)
+  );
   const [lastMorningReportDate, setLastMorningReportDate] = useState<string>(() =>
     loadStoredString(STORAGE_MORNING_DATE_KEY)
   );
 
-  const [candles, setCandles] = useState<Candle[]>([]);
+  const [candles4H, setCandles4H] = useState<Candle[]>([]);
+  const [candles1D, setCandles1D] = useState<Candle[]>([]);
   const [quote, setQuote] = useState<XauSpotQuote | null>(null);
   const [usdThb, setUsdThb] = useState<UsdThbQuote | null>(null);
   const [isLoadingMarket, setIsLoadingMarket] = useState<boolean>(true);
@@ -107,6 +134,7 @@ export function App() {
 
   const inFlightMorningRef = useRef<string>('');
   const inFlightSignalRef = useRef<string>('');
+  const inFlightSellSignalRef = useRef<string>('');
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((ok: boolean, text: string) => {
@@ -115,9 +143,7 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
   }, []);
 
-  // Persist settings (keep user's Telegram Bot Token out of localStorage? Allow saving Chat ID & scanner prefs safely;
-  // bot token stays in sessionStorage/memory or persisted only if user opts in—keep standard localStorage for preferences
-  // while keeping botToken in sessionStorage so it clears when browser closes for safer handling.)
+  // Persist non-secret settings in localStorage; keep Bot Token only in sessionStorage
   useEffect(() => {
     try {
       const { telegramBotToken, ...safePersist } = settings;
@@ -132,12 +158,13 @@ export function App() {
     }
   }, [settings]);
 
-  // Hydrate session token once on mount
   useEffect(() => {
     try {
       const sessToken = sessionStorage.getItem('megold_tg_session_token');
       if (sessToken) {
-        setSettings(prev => (prev.telegramBotToken ? prev : { ...prev, telegramBotToken: sessToken }));
+        setSettings(prev =>
+          prev.telegramBotToken ? prev : { ...prev, telegramBotToken: sessToken }
+        );
       }
     } catch {
       // Ignore
@@ -162,6 +189,14 @@ export function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem(STORAGE_LAST_SELL_ALERT_KEY, String(lastSellSignalAlertAt));
+    } catch {
+      // Ignore
+    }
+  }, [lastSellSignalAlertAt]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem(STORAGE_MORNING_DATE_KEY, lastMorningReportDate);
     } catch {
       // Ignore
@@ -178,10 +213,12 @@ export function App() {
       telegramBotToken: prev.telegramBotToken,
       telegramChatId: prev.telegramChatId
     }));
-    showToast(true, 'คืนค่าพารามิเตอร์มาตรฐาน ME GOLD 1H เรียบร้อยแล้ว');
+    showToast(
+      true,
+      'คืนค่ามาตรฐาน ME GOLD 99.99% Macro (ตัวคูณ 0.4901 · RSI ≤ 40 · Cooldown 24 ชม.) แล้ว'
+    );
   }, [showToast]);
 
-  // Fetch Telegram env status on mount
   useEffect(() => {
     fetch('/api/telegram/status')
       .then(r => (r.ok ? r.json() : null))
@@ -193,7 +230,7 @@ export function App() {
       });
   }, []);
 
-  // Fetch real-time XAUUSD 1H (250+ bars) + USD/THB
+  // Fetch real-time 4H & 1D XAUUSD + USD/THB macro market data
   const fetchMarketData = useCallback(async (isInitial = false) => {
     if (!isInitial) setIsRefreshing(true);
     try {
@@ -202,7 +239,8 @@ export function App() {
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'ไม่สามารถดึงข้อมูลราคาตลาดได้');
       }
-      setCandles(Array.isArray(data.candles) ? data.candles : []);
+      setCandles4H(Array.isArray(data.candles4H) ? data.candles4H : []);
+      setCandles1D(Array.isArray(data.candles1D) ? data.candles1D : []);
       setQuote(data.quote || null);
       setUsdThb(data.usdThb || null);
       setMarketError(null);
@@ -236,17 +274,19 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [settings.autoScanEnabled, fetchMarketData]);
 
-  // Core 4-layer ME GOLD 1H Evaluation
+  // Core Macro Trend (1D Trend + 4H Dip Entry + 1D Overbought Macro Sell) Evaluation
   const evaluation: MeGoldEvaluation = useMemo(() => {
-    return evaluateMeGold1H({
-      candles,
+    return evaluateMeGoldMacro({
+      candles4H,
+      candles1D,
       xauUsdPrice: quote?.bid ?? 0,
       usdThbRate: usdThb?.rate ?? 0,
       settings,
       lastSignalAlertAt,
+      lastSellSignalAlertAt,
       nowMs: nowTick
     });
-  }, [candles, quote, usdThb, settings, lastSignalAlertAt, nowTick]);
+  }, [candles4H, candles1D, quote, usdThb, settings, lastSignalAlertAt, lastSellSignalAlertAt, nowTick]);
 
   const appendTradeLog = useCallback(
     (params: {
@@ -266,12 +306,17 @@ export function App() {
         xauUsdPrice: evalSnap.xauUsdPrice,
         usdThbRate: evalSnap.usdThbRate,
         multiplier: settings.multiplier,
-        ema50: evalSnap.ema50,
-        ema200: evalSnap.ema200,
-        rsiPrev: evalSnap.rsiPrev,
-        rsiCurr: evalSnap.rsiCurr,
-        bbUpper: evalSnap.bbUpper,
-        bbLower: evalSnap.bbLower,
+        ema50_1D: evalSnap.ema50_1D,
+        ema200_1D: evalSnap.ema200_1D,
+        ema50_4H: evalSnap.ema50_4H,
+        rsiPrev4H: evalSnap.rsiPrev4H,
+        rsiCurr4H: evalSnap.rsiCurr4H,
+        rsiPrev1D: evalSnap.rsiPrev1D,
+        rsiCurr1D: evalSnap.rsiCurr1D,
+        bbLower4H: evalSnap.bbLower4H,
+        bbUpper1D: evalSnap.bbUpper1D,
+        tp1Baht: evalSnap.tradePlan.tp1Baht,
+        tp2Baht: evalSnap.tradePlan.tp2Baht,
         telegramSent,
         telegramStatus,
         note
@@ -317,9 +362,10 @@ export function App() {
     Boolean(settings.telegramBotToken.trim() && settings.telegramChatId.trim()) ||
     telegramEnvStatus.configuredViaEnv;
 
-  // Automatic Morning Summary Report (09:30 - 09:45 UTC+7, once per day)
+  // Automatic Morning Summary Report (09:30 - 09:45 Asia/Bangkok, weekdays only)
   useEffect(() => {
     if (!settings.autoMorningReportEnabled || !evaluation.ready) return;
+    if (evaluation.isWeekendClosed) return;
     if (!evaluation.isMorningReportWindow) return;
     if (lastMorningReportDate === evaluation.thailandDateKey) return;
     if (inFlightMorningRef.current === evaluation.thailandDateKey) return;
@@ -334,7 +380,7 @@ export function App() {
         evalSnap: evaluation,
         telegramSent: res.ok,
         telegramStatus: res.message,
-        note: 'รายงานสรุปสถานะรอบเช้าอัตโนมัติ (09:30–09:45 น.)'
+        note: 'รายงานสรุปรอบเช้าเทรนด์มหภาคอัตโนมัติ (09:30–09:45 น.)'
       });
       if (res.ok) {
         setLastMorningReportDate(evaluation.thailandDateKey);
@@ -354,50 +400,94 @@ export function App() {
     showToast
   ]);
 
-  // Automatic 4-Layer BUY/SELL Signal Alert + 4H Cooldown + Trade Log
+  // Automatic STRONG MACRO BUY Alert + 24H Buy Cooldown + Weekend Guard
   useEffect(() => {
-    if (!evaluation.ready || !evaluation.allPassed || evaluation.signal === 'NONE') return;
+    if (!evaluation.ready || evaluation.isWeekendClosed) return;
+    if (!evaluation.allPassed) return;
     if (evaluation.cooldownActive) return;
 
-    const signalKey = `${evaluation.signal}_${evaluation.evaluatedBarTime}`;
+    const signalKey = `MACRO_BUY_${evaluation.evaluatedBarTime}`;
     if (inFlightSignalRef.current === signalKey) return;
     inFlightSignalRef.current = signalKey;
 
-    const direction = evaluation.signal;
-    const now = Date.now();
-    setLastSignalAlertAt(now);
-    if (settings.soundEnabled) playSignalChime(direction);
+    setLastSignalAlertAt(Date.now());
+    if (settings.soundEnabled) playSignalChime('STRONG_MACRO_BUY');
 
     if (settings.autoTelegramEnabled && hasTelegramConfigured) {
-      const msg = formatTelegramSignalMessage({
-        direction,
-        evaluation,
-        settings
-      });
+      const msg = formatTelegramMacroSignalMessage({ evaluation, settings });
       sendTelegramMessage(msg).then(res => {
         appendTradeLog({
-          type: direction,
+          type: 'STRONG_MACRO_BUY',
           evalSnap: evaluation,
           telegramSent: res.ok,
           telegramStatus: res.message,
-          note: `สัญญาณอัตโนมัติ 1H ผ่านครบ 4 ชั้น (เริ่ม Cooldown ${settings.cooldownHours} ชม.)`
+          note: `สัญญาณ STRONG MACRO BUY ผ่านครบ 4 ชั้น (เริ่ม Cooldown ฝั่งซื้อ ${settings.cooldownHours} ชม.)`
         });
         showToast(
           res.ok,
           res.ok
-            ? `ส่งสัญญาณ ${direction} เข้า Telegram และเริ่ม Cooldown ${settings.cooldownHours} ชม. แล้ว`
-            : `พบสัญญาณ ${direction} แต่ส่ง Telegram ไม่สำเร็จ: ${res.message}`
+            ? `ส่งสัญญาณ STRONG MACRO BUY เข้า Telegram และเริ่ม Cooldown ${settings.cooldownHours} ชม. แล้ว`
+            : `พบสัญญาณ STRONG MACRO BUY แต่ส่ง Telegram ไม่สำเร็จ: ${res.message}`
         );
       });
     } else {
       appendTradeLog({
-        type: direction,
+        type: 'STRONG_MACRO_BUY',
         evalSnap: evaluation,
         telegramSent: false,
         telegramStatus: 'ปิดการส่งอัตโนมัติหรือยังไม่ได้ตั้งค่า Telegram',
-        note: `พบสัญญาณ ${direction} ครบ 4 ชั้นบนหน้าจอ (เริ่ม Cooldown ${settings.cooldownHours} ชม.)`
+        note: `พบสัญญาณ STRONG MACRO BUY บนหน้าจอ (เริ่ม Cooldown ฝั่งซื้อ ${settings.cooldownHours} ชม.)`
       });
-      showToast(true, `ตรวจพบสัญญาณ ${direction} ผ่านตัวกรองครบ 4 ชั้นและบันทึกลง Trade Log แล้ว`);
+      showToast(true, 'ตรวจพบสัญญาณ STRONG MACRO BUY ผ่านครบ 4 ชั้นและบันทึกลง Trade Log แล้ว');
+    }
+  }, [
+    evaluation,
+    settings,
+    hasTelegramConfigured,
+    sendTelegramMessage,
+    appendTradeLog,
+    showToast
+  ]);
+
+  // Automatic MACRO SELL (1D Overbought RSI >= 78) Alert + Independent 24H Sell Cooldown + Weekend Guard
+  useEffect(() => {
+    if (!evaluation.ready || evaluation.isWeekendClosed) return;
+    if (!evaluation.macroSellReady) return;
+    if (evaluation.sellCooldownActive) return;
+
+    const sellKey = `MACRO_SELL_${evaluation.evaluated1DBarTime}`;
+    if (inFlightSellSignalRef.current === sellKey) return;
+    inFlightSellSignalRef.current = sellKey;
+
+    setLastSellSignalAlertAt(Date.now());
+    if (settings.soundEnabled) playSignalChime('MACRO_SELL');
+
+    if (settings.autoTelegramEnabled && hasTelegramConfigured) {
+      const msg = formatTelegramMacroSellMessage({ evaluation, settings });
+      sendTelegramMessage(msg).then(res => {
+        appendTradeLog({
+          type: 'MACRO_SELL',
+          evalSnap: evaluation,
+          telegramSent: res.ok,
+          telegramStatus: res.message,
+          note: `สัญญาณขายทำกำไรรอบใหญ่ 1D Overbought (RSI ${evaluation.rsiPrev1D.toFixed(1)} → ${evaluation.rsiCurr1D.toFixed(1)})`
+        });
+        showToast(
+          res.ok,
+          res.ok
+            ? `ส่งสัญญาณ MACRO SELL (1D Overbought) เข้า Telegram และเริ่ม Cooldown ฝั่งขาย ${settings.cooldownHours} ชม. แล้ว`
+            : `พบสัญญาณ MACRO SELL แต่ส่ง Telegram ไม่สำเร็จ: ${res.message}`
+        );
+      });
+    } else {
+      appendTradeLog({
+        type: 'MACRO_SELL',
+        evalSnap: evaluation,
+        telegramSent: false,
+        telegramStatus: 'ปิดการส่งอัตโนมัติหรือยังไม่ได้ตั้งค่า Telegram',
+        note: `พบสัญญาณขายรอบใหญ่ 1D Overbought บนหน้าจอ (เริ่ม Cooldown ฝั่งขาย ${settings.cooldownHours} ชม.)`
+      });
+      showToast(true, 'ตรวจพบสัญญาณ MACRO SELL (1D Overbought) และบันทึกลง Trade Log แล้ว');
     }
   }, [
     evaluation,
@@ -423,24 +513,42 @@ export function App() {
     showToast(res.ok, res.ok ? 'ส่งรายงานสรุปรอบเช้าเข้า Telegram เรียบร้อยแล้ว' : res.message);
   };
 
-  const handleManualSignal = async (dir: 'BUY' | 'SELL') => {
+  const handleManualMacroBuy = async () => {
     if (!evaluation.ready) return;
-    const msg = formatTelegramSignalMessage({
-      direction: dir,
+    const msg = formatTelegramMacroSignalMessage({
       evaluation,
       settings,
       isManualTest: true
     });
     const res = await sendTelegramMessage(msg);
     appendTradeLog({
-      type: dir,
+      type: 'STRONG_MACRO_BUY',
       evalSnap: evaluation,
       telegramSent: res.ok,
       telegramStatus: res.message,
-      note: `ทดสอบส่งสัญญาณ ${dir} เข้า Telegram ด้วยตนเอง`
+      note: 'ทดสอบส่งสัญญาณ STRONG MACRO BUY (+10% / +20%) ด้วยตนเอง'
     });
-    if (res.ok && settings.soundEnabled) playSignalChime(dir);
-    showToast(res.ok, res.ok ? `ทดสอบส่งสัญญาณ ${dir} เข้า Telegram สำเร็จ` : res.message);
+    if (res.ok && settings.soundEnabled) playSignalChime('STRONG_MACRO_BUY');
+    showToast(res.ok, res.ok ? 'ทดสอบส่งสัญญาณ STRONG MACRO BUY เข้า Telegram สำเร็จ' : res.message);
+  };
+
+  const handleManualMacroSell = async () => {
+    if (!evaluation.ready) return;
+    const msg = formatTelegramMacroSellMessage({
+      evaluation,
+      settings,
+      isManualTest: true
+    });
+    const res = await sendTelegramMessage(msg);
+    appendTradeLog({
+      type: 'MACRO_SELL',
+      evalSnap: evaluation,
+      telegramSent: res.ok,
+      telegramStatus: res.message,
+      note: 'ทดสอบส่งสัญญาณ MACRO SELL (1D Overbought) ด้วยตนเอง'
+    });
+    if (res.ok && settings.soundEnabled) playSignalChime('MACRO_SELL');
+    showToast(res.ok, res.ok ? 'ทดสอบส่งสัญญาณ MACRO SELL (1D Overbought) เข้า Telegram สำเร็จ' : res.message);
   };
 
   const handleTestTelegram = async (botToken: string, chatId: string) => {
@@ -466,7 +574,6 @@ export function App() {
       />
 
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 lg:px-6 py-5 space-y-5">
-        {/* Market Error Notice */}
         {marketError && (
           <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-300 text-xs flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -483,7 +590,6 @@ export function App() {
           </div>
         )}
 
-        {/* Toast Notification */}
         {toast && (
           <div
             className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
@@ -524,12 +630,15 @@ export function App() {
               onManualRefresh={() => fetchMarketData(false)}
             />
 
+            <TradePlanCards evaluation={evaluation} />
+
             <FourLayerFilters evaluation={evaluation} />
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
               <div className="lg:col-span-8">
                 <TradingChart
-                  candles={candles}
+                  candles4H={candles4H}
+                  candles1D={candles1D}
                   evaluation={evaluation}
                   settings={settings}
                   isLoading={isLoadingMarket}
@@ -544,11 +653,17 @@ export function App() {
                   isSendingTelegram={isSendingTelegram}
                   onUpdateSettings={updateSettings}
                   onSendMorningReport={handleManualMorningReport}
-                  onSendManualSignal={handleManualSignal}
+                  onSendManualMacroBuy={handleManualMacroBuy}
+                  onSendManualMacroSell={handleManualMacroSell}
                   onResetCooldown={() => {
                     setLastSignalAlertAt(0);
                     inFlightSignalRef.current = '';
-                    showToast(true, 'รีเซ็ตสถานะ Cooldown เรียบร้อยแล้ว');
+                    showToast(true, 'รีเซ็ตสถานะ Cooldown ฝั่งซื้อ 24 ชม. เรียบร้อยแล้ว');
+                  }}
+                  onResetSellCooldown={() => {
+                    setLastSellSignalAlertAt(0);
+                    inFlightSellSignalRef.current = '';
+                    showToast(true, 'รีเซ็ตสถานะ Cooldown ฝั่งขาย 24 ชม. เรียบร้อยแล้ว');
                   }}
                   onOpenTelegramModal={() => setTelegramModalOpen(true)}
                 />

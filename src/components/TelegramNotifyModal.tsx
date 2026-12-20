@@ -112,10 +112,10 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
           <div>
             <h2 id="telegram-modal-title" className="text-base font-bold text-white">
-              ตั้งค่าการแจ้งเตือน Telegram (ME GOLD 1H)
+              ตั้งค่าการแจ้งเตือน Telegram — ME GOLD 99.99% Macro (4H & 1D)
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              รับสัญญาณ BUY/SELL อัตโนมัติและรายงานสรุปรอบเช้า (09:30–09:45 น.)
+              แจ้งเตือน STRONG MACRO BUY (+10% / +20%) จันทร์–ศุกร์ · ปุ่ม Test Telegram ใช้งานได้ตลอดเวลา
             </p>
           </div>
           <button

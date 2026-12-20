@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { RefreshCw, RotateCcw } from 'lucide-react';
 import type { MeGoldEvaluation, UsdThbQuote, XauSpotQuote } from '../types/trading';
-import { formatThaiCurrency } from '../utils/meGoldEngine';
+import { DEFAULT_MULTIPLIER_9999, formatThaiCurrency } from '../utils/meGoldEngine';
 
 interface PriceSummaryCardsProps {
   evaluation: MeGoldEvaluation;
@@ -49,22 +49,34 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="text-xs font-medium text-amber-400">
-              ราคาทองไทย ME GOLD ประมาณ (บาท)
+              ราคาทองคำแท่ง 99.99% ME GOLD ประมาณ (บาท)
             </p>
             <p className="text-xs text-slate-400 mt-0.5">
-              ทองคำแท่ง 96.5% · สูตร XAUUSD × USD/THB × ตัวคูณ
+              มาตรฐานสากล 99.99% · XAUUSD × USD/THB × ตัวคูณ
             </p>
           </div>
           <span className="text-xs font-mono-numbers text-slate-400 whitespace-nowrap">
-            1H Real-time
+            Macro 4H & 1D
           </span>
         </div>
 
-        <div className="flex items-baseline gap-2.5">
+        <div className="flex items-baseline gap-2.5 flex-wrap">
           <span className="text-3xl sm:text-4xl font-bold font-mono-numbers tracking-tight text-amber-300">
             {evaluation.thaiGoldPrice > 0 ? formatThaiCurrency(evaluation.thaiGoldPrice) : '--,---'}
           </span>
           <span className="text-sm font-medium text-amber-400/90">บาท</span>
+          {evaluation.ready && (
+            <span
+              className={`text-xs font-mono-numbers font-semibold ${
+                evaluation.thaiGoldChange4H >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {evaluation.thaiGoldChange4H >= 0 ? '+' : ''}
+              {Math.round(evaluation.thaiGoldChange4H).toLocaleString('th-TH')} (
+              {evaluation.thaiGoldChange4HPct >= 0 ? '+' : ''}
+              {evaluation.thaiGoldChange4HPct.toFixed(2)}%)
+            </span>
+          )}
         </div>
 
         <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-3">
@@ -85,11 +97,11 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
               onChange={e => handleMultiplierChange(e.target.value)}
               className="w-24 px-2.5 py-1.5 text-right text-sm font-mono-numbers font-semibold bg-[#0b0f17] border border-slate-700 focus:border-amber-400 rounded-md text-amber-200 focus:outline-none"
             />
-            {multiplier !== 0.4742 && (
+            {multiplier !== DEFAULT_MULTIPLIER_9999 && (
               <button
                 type="button"
-                onClick={() => onChangeMultiplier(0.4742)}
-                title="รีเซ็ตตัวคูณเป็น 0.4742"
+                onClick={() => onChangeMultiplier(DEFAULT_MULTIPLIER_9999)}
+                title={`รีเซ็ตตัวคูณ 99.99% เป็น ${DEFAULT_MULTIPLIER_9999}`}
                 className="p-1.5 text-slate-400 hover:text-amber-300 border border-slate-700 hover:border-amber-500/50 rounded-md transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -137,7 +149,7 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
         </div>
 
         <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
-          <span>ข้อมูล 1H ย้อนหลัง: {evaluation.barsCount} แท่ง</span>
+          <span>ข้อมูล 4H: {evaluation.bars4HCount} แท่ง · 1D: {evaluation.bars1DCount} แท่ง</span>
           <span className="font-mono-numbers">
             รีเฟรชอัตโนมัติใน {secondsToNextRefresh} วิ
           </span>
@@ -166,9 +178,9 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
         </div>
 
         <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
-          <span>เวลาไทยปัจจุบัน</span>
+          <span>เวลาไทย (Asia/Bangkok)</span>
           <span className="font-mono-numbers text-slate-200">
-            {evaluation.thailandDateKey} · {evaluation.thailandTimeText} น.
+            วัน{evaluation.thailandDayName} {evaluation.thailandDateKey} · {evaluation.thailandTimeText} น.
           </span>
         </div>
       </div>

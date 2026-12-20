@@ -3,9 +3,12 @@ import dotenv from 'dotenv';
 import type { Candle, MeGoldSettings, UsdThbQuote, XauSpotQuote } from './src/types/trading.js';
 import {
   DEFAULT_MEGOLD_SETTINGS,
-  evaluateMeGold1H,
+  DEFAULT_MULTIPLIER_9999,
+  evaluateMeGoldMacro,
+  formatTelegramMacroSellMessage,
+  formatTelegramMacroSignalMessage,
   formatTelegramMorningReport,
-  formatTelegramSignalMessage
+  getThailandTimeInfo
 } from './src/utils/meGoldEngine.js';
 
 dotenv.config();
@@ -18,19 +21,25 @@ const notificationLogs: Array<{
   target: string;
 }> = [];
 
-// Warm-instance server cron state (4h signal cooldown + 1x/day morning report)
+// Warm-instance server cron state (independent 24h Buy & Sell cooldowns + 1x/weekday morning report)
 const cronState = {
   lastSignalAlertAt: 0,
-  lastSignalDirection: '' as '' | 'BUY' | 'SELL',
+  lastSellSignalAlertAt: 0,
   lastMorningReportDate: ''
 };
 
-// Cached USD/THB exchange rate (refreshed every 60s)
+// Cached live USD/THB exchange rate (refreshed every 60s)
 let cachedUsdThb: UsdThbQuote = {
   rate: 34.25,
   source: 'Cached Reference Rate',
   updatedAt: 0
 };
+
+let cachedFxDailyHistory: Array<{ time: number; rate: number }> = [];
+let cachedFxDailyAt = 0;
+
+let cachedFx4HHistory: Array<{ time: number; rate: number }> = [];
+let cachedFx4HAt = 0;
 
 function getEnvTelegramCredentials() {
   const rawToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -60,11 +69,12 @@ async function dispatchTelegramSend(params: {
 
   const activeToken = uiToken || envBotToken;
   const activeChatId = uiChatId || envChatId;
-  const usedSource = uiToken && uiChatId
-    ? 'ui_override'
-    : envBotToken && envChatId
-    ? 'env_secrets'
-    : 'unconfigured';
+  const usedSource =
+    uiToken && uiChatId
+      ? 'ui_override'
+      : envBotToken && envChatId
+      ? 'env_secrets'
+      : 'unconfigured';
 
   if (!activeToken || !activeChatId) {
     return {
@@ -160,7 +170,6 @@ async function fetchUsdThbRate(): Promise<UsdThbQuote> {
     return cachedUsdThb;
   }
 
-  // 1. Primary: Yahoo Finance THB=X
   try {
     const res = await fetch(
       'https://query1.finance.yahoo.com/v8/finance/chart/THB=X?interval=5m&range=1d',
@@ -185,7 +194,6 @@ async function fetchUsdThbRate(): Promise<UsdThbQuote> {
     // Fallback below
   }
 
-  // 2. Fallback: Open Exchange Rate API
   try {
     const res = await fetch('https://open.er-api.com/v6/latest/USD', {
       signal: AbortSignal.timeout(4500)
@@ -206,7 +214,6 @@ async function fetchUsdThbRate(): Promise<UsdThbQuote> {
     // Fallback below
   }
 
-  // 3. Fallback: Frankfurter ECB Rate
   try {
     const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=THB', {
       signal: AbortSignal.timeout(4500)
@@ -224,10 +231,105 @@ async function fetchUsdThbRate(): Promise<UsdThbQuote> {
       }
     }
   } catch {
-    // Keep last known cached rate
+    // Keep cached rate
   }
 
   return cachedUsdThb;
+}
+
+async function fetchYahooFxSeries(
+  interval: '1d' | '1h',
+  range: '2y' | '3mo'
+): Promise<Array<{ time: number; rate: number }>> {
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/THB=X?interval=${interval}&range=${range}`,
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(5500)
+      }
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const result = data?.chart?.result?.[0];
+    const timestamps: number[] = result?.timestamp || [];
+    const closes: Array<number | null> = result?.indicators?.quote?.[0]?.close || [];
+    const points: Array<{ time: number; rate: number }> = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      const rate = closes[i];
+      if (typeof rate === 'number' && rate > 20 && rate < 60) {
+        points.push({ time: timestamps[i] * 1000, rate: Number(rate.toFixed(4)) });
+      }
+    }
+    return points;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchUsdThbMacroHistories(): Promise<{
+  fxDaily: Array<{ time: number; rate: number }>;
+  fx4H: Array<{ time: number; rate: number }>;
+}> {
+  const now = Date.now();
+  const tasks: Array<Promise<void>> = [];
+
+  if (cachedFxDailyHistory.length === 0 || now - cachedFxDailyAt > 30 * 60_000) {
+    tasks.push(
+      fetchYahooFxSeries('1d', '2y').then(pts => {
+        if (pts.length > 0) {
+          cachedFxDailyHistory = pts;
+          cachedFxDailyAt = now;
+        }
+      })
+    );
+  }
+
+  if (cachedFx4HHistory.length === 0 || now - cachedFx4HAt > 10 * 60_000) {
+    tasks.push(
+      fetchYahooFxSeries('1h', '3mo').then(pts => {
+        if (pts.length > 0) {
+          cachedFx4HHistory = pts;
+          cachedFx4HAt = now;
+        }
+      })
+    );
+  }
+
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+
+  return {
+    fxDaily: cachedFxDailyHistory,
+    fx4H: cachedFx4HHistory.length > 0 ? cachedFx4HHistory : cachedFxDailyHistory
+  };
+}
+
+function alignUsdThbToCandles(
+  candles: Candle[],
+  fxHistory: Array<{ time: number; rate: number }>,
+  liveRate: number
+): Candle[] {
+  if (!candles.length) return candles;
+  if (!fxHistory.length) {
+    return candles.map(c => ({ ...c, usdThb: liveRate }));
+  }
+
+  let fxIdx = 0;
+  let lastKnownFx = fxHistory[0].rate;
+  const lastCandleIdx = candles.length - 1;
+
+  return candles.map((c, idx) => {
+    if (idx === lastCandleIdx) {
+      return { ...c, usdThb: liveRate };
+    }
+    while (fxIdx < fxHistory.length && fxHistory[fxIdx].time <= c.time) {
+      lastKnownFx = fxHistory[fxIdx].rate;
+      fxIdx++;
+    }
+    return { ...c, usdThb: lastKnownFx };
+  });
 }
 
 // Fetch live XAU/USD spot quote (Swissquote -> Binance PAXG -> Yahoo GC=F)
@@ -291,7 +393,7 @@ async function fetchLiveSpotQuote(): Promise<XauSpotQuote> {
   }
 
   const yRes = await fetch(
-    'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1h&range=5d',
+    'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1d&range=5d',
     {
       headers: { 'User-Agent': 'Mozilla/5.0' },
       signal: AbortSignal.timeout(4500)
@@ -317,109 +419,174 @@ async function fetchLiveSpotQuote(): Promise<XauSpotQuote> {
   throw new Error('ไม่สามารถดึงราคา XAUUSD แบบ Real-time ได้ในขณะนี้');
 }
 
-// Fetch >= 250 1H candles (target 300 bars) aligned to live XAUUSD spot
-async function fetchXauUsd1HData(): Promise<{
+function normalizeBinanceKlines(rawKlines: Array<Array<string | number>>, liveSpot: number): Candle[] {
+  if (!Array.isArray(rawKlines) || rawKlines.length === 0) return [];
+  const lastRawClose = parseFloat(String(rawKlines[rawKlines.length - 1][4]));
+  const basisDelta = liveSpot - lastRawClose;
+
+  return rawKlines.map((k, idx) => {
+    const open = Number((parseFloat(String(k[1])) + basisDelta).toFixed(2));
+    const high = Number((parseFloat(String(k[2])) + basisDelta).toFixed(2));
+    const low = Number((parseFloat(String(k[3])) + basisDelta).toFixed(2));
+    const close =
+      idx === rawKlines.length - 1
+        ? liveSpot
+        : Number((parseFloat(String(k[4])) + basisDelta).toFixed(2));
+    return {
+      time: Number(k[0]),
+      open,
+      high: Math.max(high, close, open),
+      low: Math.min(low, close, open),
+      close,
+      volume: Math.round(parseFloat(String(k[5])) * 100) || 50
+    };
+  });
+}
+
+async function fetchYahooGoldFallback(
+  interval: '1h' | '1d',
+  range: '3mo' | '2y',
+  liveSpot: number,
+  aggregateTo4H: boolean
+): Promise<Candle[]> {
+  try {
+    const yRes = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=${interval}&range=${range}`,
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(6000)
+      }
+    );
+    if (!yRes.ok) return [];
+    const yData = await yRes.json();
+    const result = yData?.chart?.result?.[0];
+    const timestamps: number[] = result?.timestamp || [];
+    const q = result?.indicators?.quote?.[0] || {};
+    const rawList: Candle[] = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      if (q.open?.[i] != null && q.close?.[i] != null) {
+        rawList.push({
+          time: timestamps[i] * 1000,
+          open: q.open[i],
+          high: q.high[i] ?? q.close[i],
+          low: q.low[i] ?? q.close[i],
+          close: q.close[i],
+          volume: q.volume?.[i] || 50
+        });
+      }
+    }
+    if (rawList.length === 0) return [];
+
+    let grouped = rawList;
+    if (aggregateTo4H) {
+      const bucketMs = 4 * 3600 * 1000;
+      const map = new Map<number, Candle>();
+      for (const c of rawList) {
+        const key = Math.floor(c.time / bucketMs) * bucketMs;
+        const existing = map.get(key);
+        if (!existing) {
+          map.set(key, { ...c, time: key });
+        } else {
+          existing.high = Math.max(existing.high, c.high);
+          existing.low = Math.min(existing.low, c.low);
+          existing.close = c.close;
+          existing.volume += c.volume;
+        }
+      }
+      grouped = Array.from(map.values()).sort((a, b) => a.time - b.time);
+    }
+
+    const sliced = grouped.slice(-300);
+    const basisDelta = liveSpot - sliced[sliced.length - 1].close;
+    return sliced.map((c, idx, arr) => {
+      const open = Number((c.open + basisDelta).toFixed(2));
+      const high = Number((c.high + basisDelta).toFixed(2));
+      const low = Number((c.low + basisDelta).toFixed(2));
+      const close = idx === arr.length - 1 ? liveSpot : Number((c.close + basisDelta).toFixed(2));
+      return {
+        time: c.time,
+        open,
+        high: Math.max(high, close, open),
+        low: Math.min(low, close, open),
+        close,
+        volume: c.volume
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+// Fetch 4H (300 bars) and 1D (300 bars) XAUUSD candles aligned to live spot
+async function fetchXauUsdMacroData(): Promise<{
   quote: XauSpotQuote;
-  candles: Candle[];
+  candles4H: Candle[];
+  candles1D: Candle[];
 }> {
-  const [quote, klineRes] = await Promise.all([
+  const [quote, res4H, res1D] = await Promise.all([
     fetchLiveSpotQuote(),
-    fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1h&limit=300', {
+    fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=4h&limit=300', {
+      signal: AbortSignal.timeout(5500)
+    }).catch(() => null),
+    fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1d&limit=300', {
       signal: AbortSignal.timeout(5500)
     }).catch(() => null)
   ]);
 
-  let candles: Candle[] = [];
+  let candles4H: Candle[] = [];
+  let candles1D: Candle[] = [];
 
-  if (klineRes && klineRes.ok) {
-    const rawKlines = await klineRes.json();
-    if (Array.isArray(rawKlines) && rawKlines.length >= 250) {
-      const lastRawClose = parseFloat(rawKlines[rawKlines.length - 1][4]);
-      const basisDelta = quote.bid - lastRawClose;
-
-      candles = rawKlines.map((k: Array<string | number>, idx: number) => {
-        const open = Number((parseFloat(String(k[1])) + basisDelta).toFixed(2));
-        const high = Number((parseFloat(String(k[2])) + basisDelta).toFixed(2));
-        const low = Number((parseFloat(String(k[3])) + basisDelta).toFixed(2));
-        const close =
-          idx === rawKlines.length - 1
-            ? quote.bid
-            : Number((parseFloat(String(k[4])) + basisDelta).toFixed(2));
-        return {
-          time: Number(k[0]),
-          open,
-          high: Math.max(high, close, open),
-          low: Math.min(low, close, open),
-          close,
-          volume: Math.round(parseFloat(String(k[5])) * 100) || 50
-        };
-      });
+  if (res4H && res4H.ok) {
+    const raw4H = await res4H.json();
+    if (Array.isArray(raw4H) && raw4H.length >= 220) {
+      candles4H = normalizeBinanceKlines(raw4H, quote.bid);
     }
   }
 
-  // Fallback: Yahoo Finance GC=F 1H over 1 month (~350-500 1H bars)
-  if (candles.length < 250) {
-    const yRes = await fetch(
-      'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1h&range=1mo',
-      {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(5500)
-      }
+  if (res1D && res1D.ok) {
+    const raw1D = await res1D.json();
+    if (Array.isArray(raw1D) && raw1D.length >= 220) {
+      candles1D = normalizeBinanceKlines(raw1D, quote.bid);
+    }
+  }
+
+  // Fallback to Yahoo GC=F if either timeframe had insufficient bars
+  const fallbacks: Array<Promise<void>> = [];
+  if (candles4H.length < 220) {
+    fallbacks.push(
+      fetchYahooGoldFallback('1h', '3mo', quote.bid, true).then(bars => {
+        if (bars.length > candles4H.length) candles4H = bars;
+      })
     );
-    if (yRes.ok) {
-      const yData = await yRes.json();
-      const result = yData?.chart?.result?.[0];
-      const timestamps: number[] = result?.timestamp || [];
-      const q = result?.indicators?.quote?.[0] || {};
-      const rawList: Candle[] = [];
-      for (let i = 0; i < timestamps.length; i++) {
-        if (q.open?.[i] != null && q.close?.[i] != null) {
-          rawList.push({
-            time: timestamps[i] * 1000,
-            open: q.open[i],
-            high: q.high[i] ?? q.close[i],
-            low: q.low[i] ?? q.close[i],
-            close: q.close[i],
-            volume: q.volume?.[i] || 50
-          });
-        }
-      }
-      if (rawList.length > 0) {
-        const basisDelta = quote.bid - rawList[rawList.length - 1].close;
-        candles = rawList.slice(-300).map((c, idx, arr) => {
-          const open = Number((c.open + basisDelta).toFixed(2));
-          const high = Number((c.high + basisDelta).toFixed(2));
-          const low = Number((c.low + basisDelta).toFixed(2));
-          const close = idx === arr.length - 1 ? quote.bid : Number((c.close + basisDelta).toFixed(2));
-          return {
-            time: c.time,
-            open,
-            high: Math.max(high, close, open),
-            low: Math.min(low, close, open),
-            close,
-            volume: c.volume
-          };
-        });
-      }
-    }
+  }
+  if (candles1D.length < 220) {
+    fallbacks.push(
+      fetchYahooGoldFallback('1d', '2y', quote.bid, false).then(bars => {
+        if (bars.length > candles1D.length) candles1D = bars;
+      })
+    );
+  }
+  if (fallbacks.length > 0) {
+    await Promise.all(fallbacks);
   }
 
-  if (candles.length >= 2) {
-    const prevClose = candles[candles.length - 2].close;
+  if (candles4H.length >= 2) {
+    const prevClose = candles4H[candles4H.length - 2].close;
     const diff = Number((quote.bid - prevClose).toFixed(2));
     const pct = prevClose > 0 ? Number(((diff / prevClose) * 100).toFixed(2)) : 0;
     quote.change1h = diff;
     quote.change1hPct = pct;
   }
 
-  return { quote, candles };
+  return { quote, candles4H, candles1D };
 }
 
 function parseCronSettings(query: Record<string, unknown>): MeGoldSettings {
   const multRaw = Number(query.multiplier);
-  const multiplier = Number.isFinite(multRaw) && multRaw > 0.1 && multRaw < 2 ? multRaw : 0.4742;
+  const multiplier =
+    Number.isFinite(multRaw) && multRaw > 0.1 && multRaw < 2 ? multRaw : DEFAULT_MULTIPLIER_9999;
   const cdRaw = Number(query.cooldownHours);
-  const cooldownHours = Number.isFinite(cdRaw) && cdRaw >= 0 && cdRaw <= 24 ? cdRaw : 4;
+  const cooldownHours = Number.isFinite(cdRaw) && cdRaw >= 0 && cdRaw <= 168 ? cdRaw : 24;
 
   return {
     ...DEFAULT_MEGOLD_SETTINGS,
@@ -524,17 +691,28 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // API: Unified ME GOLD 96.5% 1H Market Data (XAUUSD 1H >= 250 bars + USD/THB)
+  // API: Unified ME GOLD 99.99% Macro Market Data (4H + 1D candles with historical USD/THB)
   app.get('/api/market/megold', async (_req, res) => {
     try {
-      const [market, usdThb] = await Promise.all([fetchXauUsd1HData(), fetchUsdThbRate()]);
+      const [market, usdThb, fxHistories] = await Promise.all([
+        fetchXauUsdMacroData(),
+        fetchUsdThbRate(),
+        fetchUsdThbMacroHistories()
+      ]);
+
+      const candles4H = alignUsdThbToCandles(market.candles4H, fxHistories.fx4H, usdThb.rate);
+      const candles1D = alignUsdThbToCandles(market.candles1D, fxHistories.fxDaily, usdThb.rate);
+
       return res.json({
         success: true,
-        timeframe: '1H',
-        barsCount: market.candles.length,
+        purity: '99.99%',
+        mode: 'MACRO_TREND_4H_1D',
+        bars4HCount: candles4H.length,
+        bars1DCount: candles1D.length,
         quote: market.quote,
         usdThb,
-        candles: market.candles,
+        candles4H,
+        candles1D,
         fetchedAt: new Date().toISOString()
       });
     } catch (error: unknown) {
@@ -543,7 +721,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // API: 24/7 Server-Side Cron Scanner for ME GOLD 96.5% (1H) + Morning Summary + 4H Cooldown
+  // API: Server-Side Cron Scanner for ME GOLD 99.99% Macro Trend (4H & 1D) + Weekend Filter + 24H Cooldown
   app.all('/api/cron/scan', async (req, res) => {
     try {
       const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
@@ -564,17 +742,47 @@ export function createApiApp(): express.Express {
         }
       }
 
-      const settings = parseCronSettings(req.query as Record<string, unknown>);
-      const notifyMode = String(req.query.notify || 'telegram').toLowerCase();
+      const thNow = getThailandTimeInfo();
       const forceType = String(req.query.force || '').toUpperCase();
 
-      const [market, usdThb] = await Promise.all([fetchXauUsd1HData(), fetchUsdThbRate()]);
-      const evaluation = evaluateMeGold1H({
-        candles: market.candles,
+      // Weekend Filter (Asia/Bangkok): Skip Sat all day, Sun all day, Mon before 09:30
+      if (thNow.isWeekendClosed && forceType !== 'TEST') {
+        return res.status(200).json({
+          success: true,
+          status: 'WEEKEND_MARKET_CLOSED',
+          strategy: 'ME_GOLD_9999_MACRO_4H_1D',
+          purity: '99.99%',
+          weekendClosed: true,
+          reason: thNow.weekendReason,
+          thailandTime: `วัน${thNow.dayName} ${thNow.dateKey} ${thNow.timeText} Asia/Bangkok`,
+          dispatch: {
+            morningReport: { skipped: true, reason: thNow.weekendReason },
+            signal: { skipped: true, reason: thNow.weekendReason }
+          },
+          checkedAt: new Date().toISOString()
+        });
+      }
+
+      const settings = parseCronSettings(req.query as Record<string, unknown>);
+      const notifyMode = String(req.query.notify || 'telegram').toLowerCase();
+
+      const [market, usdThb, fxHistories] = await Promise.all([
+        fetchXauUsdMacroData(),
+        fetchUsdThbRate(),
+        fetchUsdThbMacroHistories()
+      ]);
+
+      const candles4H = alignUsdThbToCandles(market.candles4H, fxHistories.fx4H, usdThb.rate);
+      const candles1D = alignUsdThbToCandles(market.candles1D, fxHistories.fxDaily, usdThb.rate);
+
+      const evaluation = evaluateMeGoldMacro({
+        candles4H,
+        candles1D,
         xauUsdPrice: market.quote.bid,
         usdThbRate: usdThb.rate,
         settings,
-        lastSignalAlertAt: cronState.lastSignalAlertAt
+        lastSignalAlertAt: cronState.lastSignalAlertAt,
+        lastSellSignalAlertAt: cronState.lastSellSignalAlertAt
       });
 
       const { envBotToken, envChatId } = getEnvTelegramCredentials();
@@ -582,13 +790,15 @@ export function createApiApp(): express.Express {
 
       let morningReportResult: Record<string, unknown> = { skipped: true };
       let signalResult: Record<string, unknown> = { skipped: true };
-      let status = 'SCANNING_1H';
+      let sellSignalResult: Record<string, unknown> = { skipped: true };
+      let status = 'SCANNING_MACRO_4H_1D';
 
-      // 1. Morning Summary Report once per day during 09:30 - 09:45 UTC+7
+      // 1. Morning Summary Report once per weekday during 09:30 - 09:45 Asia/Bangkok
       const shouldSendMorning =
-        (evaluation.isMorningReportWindow &&
+        !evaluation.isWeekendClosed &&
+        ((evaluation.isMorningReportWindow &&
           cronState.lastMorningReportDate !== evaluation.thailandDateKey) ||
-        forceType === 'MORNING';
+          forceType === 'MORNING');
 
       if (shouldSendMorning && evaluation.ready) {
         if (canNotifyTelegram) {
@@ -607,60 +817,91 @@ export function createApiApp(): express.Express {
         }
       }
 
-      // 2. 4-Layer Filter Signal Dispatch (with 4H Cooldown)
-      const effectiveSignal =
-        forceType === 'BUY' || forceType === 'SELL' ? forceType : evaluation.signal;
+      // 2. STRONG MACRO BUY Dispatch (with 24H Buy Cooldown & Weekend Guard)
+      const shouldSendBuy =
+        !evaluation.isWeekendClosed &&
+        evaluation.ready &&
+        (evaluation.allPassed || forceType === 'BUY');
 
-      if (effectiveSignal !== 'NONE' && evaluation.ready) {
+      if (shouldSendBuy) {
         if (canNotifyTelegram) {
-          const msg = formatTelegramSignalMessage({
-            direction: effectiveSignal,
+          const msg = formatTelegramMacroSignalMessage({
             evaluation,
             settings,
-            isManualTest: forceType === 'BUY' || forceType === 'SELL'
+            isManualTest: forceType === 'BUY'
           });
           const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
           signalResult = tgRes.body;
-          if (tgRes.body.success && forceType !== 'BUY' && forceType !== 'SELL') {
+          if (tgRes.body.success && forceType !== 'BUY') {
             cronState.lastSignalAlertAt = Date.now();
-            cronState.lastSignalDirection = effectiveSignal;
           }
         }
-        status = `SIGNAL_${effectiveSignal}`;
+        status = 'SIGNAL_STRONG_MACRO_BUY';
+      }
+
+      // 3. MACRO SELL (1D Overbought RSI >= 78) Dispatch (with independent 24H Sell Cooldown & Weekend Guard)
+      const shouldSendSell =
+        !evaluation.isWeekendClosed &&
+        evaluation.ready &&
+        (evaluation.macroSellReady || forceType === 'SELL');
+
+      if (shouldSendSell) {
+        if (canNotifyTelegram) {
+          const msg = formatTelegramMacroSellMessage({
+            evaluation,
+            settings,
+            isManualTest: forceType === 'SELL'
+          });
+          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+          sellSignalResult = tgRes.body;
+          if (tgRes.body.success && forceType !== 'SELL') {
+            cronState.lastSellSignalAlertAt = Date.now();
+          }
+        }
+        status = 'SIGNAL_MACRO_SELL_1D_OVERBOUGHT';
       }
 
       return res.status(200).json({
         success: true,
         status,
-        strategy: 'ME_GOLD_965_1H_SCANNER',
-        timeframe: '1H',
-        barsCount: evaluation.barsCount,
-        thailandTime: `${evaluation.thailandDateKey} ${evaluation.thailandTimeText} UTC+7`,
+        strategy: 'ME_GOLD_9999_MACRO_4H_1D',
+        purity: '99.99%',
+        weekendClosed: evaluation.isWeekendClosed,
+        bars4HCount: evaluation.bars4HCount,
+        bars1DCount: evaluation.bars1DCount,
+        thailandTime: `วัน${evaluation.thailandDayName} ${evaluation.thailandDateKey} ${evaluation.thailandTimeText} Asia/Bangkok`,
         prices: {
           thaiGoldBaht: evaluation.thaiGoldPrice,
           xauUsd: evaluation.xauUsdPrice,
           usdThb: evaluation.usdThbRate,
           multiplier: settings.multiplier
         },
-        indicators: {
-          ema50: evaluation.ema50,
-          ema200: evaluation.ema200,
-          rsiPrev: evaluation.rsiPrev,
-          rsiCurr: evaluation.rsiCurr,
-          bbUpper: evaluation.bbUpper,
-          bbMiddle: evaluation.bbMiddle,
-          bbLower: evaluation.bbLower
+        indicatorsThb: {
+          ema50_1D: evaluation.ema50_1D,
+          ema200_1D: evaluation.ema200_1D,
+          rsiPrev1D: evaluation.rsiPrev1D,
+          rsiCurr1D: evaluation.rsiCurr1D,
+          bbUpper1D: evaluation.bbUpper1D,
+          ema50_4H: evaluation.ema50_4H,
+          ema200_4H: evaluation.ema200_4H,
+          rsiPrev4H: evaluation.rsiPrev4H,
+          rsiCurr4H: evaluation.rsiCurr4H,
+          bbLower4H: evaluation.bbLower4H,
+          bbUpper4H: evaluation.bbUpper4H
         },
+        tradePlan: evaluation.tradePlan,
         filters: {
           primeTime: evaluation.filters.primeTime.passed,
-          majorTrend: evaluation.filters.majorTrend.passed,
-          rsiHook: evaluation.filters.rsiHook.passed,
-          bbCooldown: evaluation.filters.bbCooldown.passed
+          macroTrend1D: evaluation.filters.macroTrend1D.passed,
+          rsiHook4H: evaluation.filters.rsiHook4H.passed,
+          pullbackCooldown4H: evaluation.filters.pullbackCooldown4H.passed,
+          overbought1D: evaluation.filters.overbought1D.passed
         },
         signal: evaluation.signal,
         dispatch: {
           morningReport: morningReportResult,
-          signal: signalResult
+          buySignal: signalResult,
+          sellSignal: sellSignalResult
         },
         checkedAt: new Date().toISOString()
       });
@@ -679,8 +920,9 @@ export function createApiApp(): express.Express {
   app.get('/api/health', (_req, res) => {
     return res.json({
       status: 'online',
-      strategy: 'ME GOLD 96.5% 1H Signal Scanner',
-      instrument: 'XAUUSD + USD/THB -> Thai Gold 96.5%',
+      strategy: 'ME GOLD 99.99% Macro Trend Scanner (4H & 1D)',
+      instrument: 'XAUUSD * USD/THB * 0.4901 -> Thai Gold 99.99% (THB)',
+      targets: 'TP1 +10% | TP2 +20% (No Stop Loss)',
       notifications: 'Telegram Only',
       time: new Date().toISOString()
     });
