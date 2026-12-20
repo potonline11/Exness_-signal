@@ -9,10 +9,11 @@ import type {
 } from '../types/luna';
 import { getThailandTimeInfo } from './meGoldEngine';
 
-export const LUNA_TREND_BUFFER_PCT = 1.5; // +/- 1.5% distance from EMA 200
-export const LUNA_RSI_DIP_MAX = 45; // RSI < 45 then bouncing up
-export const LUNA_RSI_SELL_MIN = 75; // RSI >= 75 extreme take profit
-export const LUNA_SELL_BREAKDOWN_VOL_MULT = 1.5; // Price < EMA 50 with Volume >= 1.5x SMA20
+export const LUNA_TREND_BUFFER_PCT = 1.5; // Price >= +1.5% above 4H EMA 200
+export const LUNA_RSI_MIN_BUY = 55; // RSI (14) > 55 momentum confirmation
+export const LUNA_VOLUME_SURGE_MULT = 1.2; // Volume > 1.2x SMA 20
+export const LUNA_SINGLE_TP_PCT = 25; // Single TP = Entry * 1.25 (+25%), No SL
+export const LUNA_COOLDOWN_HOURS = 24; // 24-hour anti-spam cooldown (resets if price drops below EMA 200)
 
 export function formatLunaPrice(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0.000000';
@@ -25,6 +26,15 @@ export function formatCompactVolume(vol: number): string {
   if (vol >= 1_000_000) return `${(vol / 1_000_000).toFixed(2)}M`;
   if (vol >= 1_000) return `${(vol / 1_000).toFixed(1)}K`;
   return vol.toFixed(0);
+}
+
+export function formatLunaCooldownRemaining(remainingMs: number): string {
+  if (remainingMs <= 0) return 'พร้อมส่งสัญญาณ';
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) return `เหลือ ${hours} ชม. ${minutes} นาที`;
+  return `เหลือ ${minutes} นาที`;
 }
 
 export function calculateLunaEmaSeries(values: number[], period: number): Array<number | null> {
@@ -73,36 +83,6 @@ export function calculateLunaRsiSeries(closes: number[], period = 14): Array<num
   return result;
 }
 
-export function calculateLunaAtrSeries(candles: LunaCandle[], period = 14): Array<number | null> {
-  const result: Array<number | null> = new Array(candles.length).fill(null);
-  if (candles.length <= period || period <= 0) return result;
-
-  const trueRanges: number[] = new Array(candles.length).fill(0);
-  trueRanges[0] = candles[0].high - candles[0].low;
-  for (let i = 1; i < candles.length; i++) {
-    const prevClose = candles[i - 1].close;
-    const tr = Math.max(
-      candles[i].high - candles[i].low,
-      Math.abs(candles[i].high - prevClose),
-      Math.abs(candles[i].low - prevClose)
-    );
-    trueRanges[i] = tr;
-  }
-
-  let sum = 0;
-  for (let i = 1; i <= period; i++) {
-    sum += trueRanges[i];
-  }
-  let atr = sum / period;
-  result[period] = atr;
-
-  for (let i = period + 1; i < candles.length; i++) {
-    atr = (atr * (period - 1) + trueRanges[i]) / period;
-    result[i] = atr;
-  }
-  return result;
-}
-
 export function calculateVolumeSmaSeries(volumes: number[], period = 20): Array<number | null> {
   const result: Array<number | null> = new Array(volumes.length).fill(null);
   if (volumes.length < period || period <= 0) return result;
@@ -128,43 +108,38 @@ export function buildLunaIndicatorSeries(candles: LunaCandle[]): LunaIndicatorSe
     ema50: calculateLunaEmaSeries(closes, 50),
     ema200: calculateLunaEmaSeries(closes, 200),
     rsi14: calculateLunaRsiSeries(closes, 14),
-    atr14: calculateLunaAtrSeries(candles, 14),
     volSma20: calculateVolumeSmaSeries(volumes, 20)
   };
 }
 
-export function calculateLunaTradePlan(entry: number, atr14: number): LunaTradePlan {
+// Spot Buy-Only Single TP Plan: TP = Entry * 1.25 (+25%), NO Stop Loss (Hold Spot)
+export function calculateLunaTradePlan(entry: number): LunaTradePlan {
   const safeEntry = entry > 0 ? entry : 0;
-  const safeAtr = atr14 > 0 ? atr14 : safeEntry * 0.015;
-
-  const tp1 = safeEntry + 1.5 * safeAtr;
-  const tp2 = safeEntry + 3.0 * safeAtr;
-  const sl = Math.max(0, safeEntry - 1.5 * safeAtr);
-
-  const tp1Pct = safeEntry > 0 ? ((tp1 - safeEntry) / safeEntry) * 100 : 0;
-  const tp2Pct = safeEntry > 0 ? ((tp2 - safeEntry) / safeEntry) * 100 : 0;
-  const slPct = safeEntry > 0 ? ((sl - safeEntry) / safeEntry) * 100 : 0;
+  const tp = safeEntry * (1 + LUNA_SINGLE_TP_PCT / 100);
 
   return {
     entry: safeEntry,
-    tp1,
-    tp2,
-    sl,
-    atr14: safeAtr,
-    tp1Pct,
-    tp2Pct,
-    slPct
+    tp,
+    tpDiff: tp - safeEntry,
+    tpPct: LUNA_SINGLE_TP_PCT
   };
 }
 
 export function evaluateBitkubLuna4H(params: {
   candles: LunaCandle[];
   liveLastPrice?: number;
-  lastAlertKey?: string;
+  lastBuyAlertAt?: number;
+  cooldownHours?: number;
+  nowMs?: number;
 }): LunaEvaluation {
-  const { candles, liveLastPrice = 0, lastAlertKey = '' } = params;
+  const {
+    candles,
+    liveLastPrice = 0,
+    lastBuyAlertAt = 0,
+    cooldownHours = LUNA_COOLDOWN_HOURS,
+    nowMs = Date.now()
+  } = params;
 
-  // Align latest bar close with live ticker if available
   const alignedCandles =
     candles.length > 0 && liveLastPrice > 0
       ? candles.map((c, idx) =>
@@ -187,16 +162,18 @@ export function evaluateBitkubLuna4H(params: {
   const change4H = n >= 2 ? lastPrice - prevClose : 0;
   const change4HPct = n >= 2 && prevClose > 0 ? (change4H / prevClose) * 100 : 0;
 
+  const cooldownMs = Math.max(0, cooldownHours) * 60 * 60 * 1000;
+  const elapsedMs = lastBuyAlertAt > 0 ? nowMs - lastBuyAlertAt : Number.MAX_SAFE_INTEGER;
+  const cooldownActiveRaw = lastBuyAlertAt > 0 && elapsedMs < cooldownMs;
+  const cooldownRemainingMsRaw = cooldownActiveRaw ? Math.max(0, cooldownMs - elapsedMs) : 0;
+
   const hasEnough =
     n >= 201 &&
     series.ema200[n - 1] !== null &&
     series.ema50[n - 1] !== null &&
-    series.ema50[n - 2] !== null &&
     series.ema20[n - 1] !== null &&
-    series.ema20[n - 2] !== null &&
     series.rsi14[n - 1] !== null &&
     series.rsi14[n - 2] !== null &&
-    series.atr14[n - 1] !== null &&
     series.volSma20[n - 1] !== null;
 
   if (!hasEnough) {
@@ -217,36 +194,35 @@ export function evaluateBitkubLuna4H(params: {
       change4H,
       change4HPct,
       ema20: 0,
-      ema20Prev: 0,
       ema50: 0,
-      ema50Prev: 0,
       ema200: 0,
       distanceFromEma200Pct: 0,
+      isBelowEma200: false,
       rsiPrev: 50,
       rsiCurr: 50,
-      atr14: 0,
       currentVolume: 0,
       volumeSma20: 0,
       volumeRatio: 0,
       trendState: 'SIDEWAYS',
       trendLabel: 'กำลังโหลดข้อมูลเทรนด์ 4H...',
       trendShortLabel: 'กำลังโหลด',
-      ema20CrossUpEma50: false,
-      rsiDipBounce: false,
-      volumeAboveAvg: false,
-      rsiOverboughtSell: false,
-      ema50BreakdownSell: false,
+      priceAboveEma200Passed: false,
+      bullishEmaAlignPassed: false,
+      rsiMomentumPassed: false,
+      volumeSurgePassed: false,
+      allBuyConditionsMet: false,
       signal: 'NONE',
+      autoAlertReady: false,
       signalHeadline: 'กำลังโหลดข้อมูล LUNA/THB (4H)',
       signalReason: 'รอรับแท่งเทียน 4H ย้อนหลังครบ 250 แท่งจาก Bitkub',
-      alertKey: '',
-      duplicateBlocked: false,
-      tradePlan: calculateLunaTradePlan(lastPrice, 0),
+      cooldownActive: cooldownActiveRaw,
+      cooldownRemainingMs: cooldownRemainingMsRaw,
+      tradePlan: calculateLunaTradePlan(lastPrice),
       filters: {
-        majorTrend: waiting('majorTrend', '1. เทรนด์ใหญ่ (EMA 50 / EMA 200 ±1.5%)'),
-        buyTrigger: waiting('buyTrigger', '2. จุดเข้าซื้อ 4H (EMA 20×50 / RSI < 45)'),
-        volumeConfirm: waiting('volumeConfirm', '3. ยืนยันแรงซื้อขาย (Volume vs SMA 20)'),
-        sellTrigger: waiting('sellTrigger', '4. เงื่อนไขขายทำกำไร (RSI ≥ 75 / หลุด EMA 50)')
+        priceAboveEma200: waiting('priceAboveEma200', '1. ราคาเหนือ EMA 200 (≥ +1.5%)'),
+        bullishEmaAlign: waiting('bullishEmaAlign', '2. โครงสร้างขาขึ้น (EMA 20 > 50 > 200)'),
+        rsiMomentum: waiting('rsiMomentum', '3. โมเมนตัม RSI (14) > 55'),
+        volumeSurge: waiting('volumeSurge', '4. ปริมาณซื้อขาย (Volume > 1.2x SMA 20)')
       },
       series
     };
@@ -254,133 +230,107 @@ export function evaluateBitkubLuna4H(params: {
 
   const currBar = alignedCandles[n - 1];
   const ema20 = series.ema20[n - 1] as number;
-  const ema20Prev = series.ema20[n - 2] as number;
   const ema50 = series.ema50[n - 1] as number;
-  const ema50Prev = series.ema50[n - 2] as number;
   const ema200 = series.ema200[n - 1] as number;
   const rsiCurr = series.rsi14[n - 1] as number;
   const rsiPrev = series.rsi14[n - 2] as number;
-  const atr14 = series.atr14[n - 1] as number;
   const volumeSma20 = series.volSma20[n - 1] as number;
   const currentVolume = currBar.volume;
   const volumeRatio = volumeSma20 > 0 ? currentVolume / volumeSma20 : 0;
 
   const distanceFromEma200Pct = ema200 > 0 ? ((lastPrice - ema200) / ema200) * 100 : 0;
+  const isBelowEma200 = lastPrice < ema200;
 
-  // 1) Strict Major Trend Filter:
-  //    Strong Uptrend: Price > EMA200 by >= +1.5% AND EMA50 > EMA200
-  //    Strong Downtrend: Price < EMA200 by <= -1.5% AND EMA50 < EMA200
+  // Anti-spam cooldown automatically resets if price resets below EMA 200 (new trend cycle)
+  const cooldownActive = !isBelowEma200 && cooldownActiveRaw;
+  const cooldownRemainingMs = cooldownActive ? cooldownRemainingMsRaw : 0;
+
+  // Strict 4 Major Uptrend Buy Conditions:
+  // 1) Price >= +1.5% above 4H EMA 200
+  // 2) Bullish EMA alignment (EMA 20 > EMA 50 > EMA 200)
+  // 3) RSI (14) > 55
+  // 4) Volume > 1.2x SMA 20
+  const priceAboveEma200Passed = distanceFromEma200Pct >= LUNA_TREND_BUFFER_PCT;
+  const bullishEmaAlignPassed = ema20 > ema50 && ema50 > ema200;
+  const rsiMomentumPassed = rsiCurr > LUNA_RSI_MIN_BUY;
+  const volumeSurgePassed = volumeSma20 > 0 && volumeRatio > LUNA_VOLUME_SURGE_MULT;
+
+  const allBuyConditionsMet =
+    priceAboveEma200Passed &&
+    bullishEmaAlignPassed &&
+    rsiMomentumPassed &&
+    volumeSurgePassed;
+
+  // Major Trend State Classification
   let trendState: LunaTrendState = 'SIDEWAYS';
-  let trendLabel = 'พักตัวออกข้าง — งดเทรด (Sideways / ชนแนวเส้น)';
-  let trendShortLabel = 'พักตัวออกข้าง-งดเทรด';
+  let trendLabel = 'พักตัวออกข้าง — เงียบอัตโนมัติ (No Buy Signal)';
+  let trendShortLabel = 'พักตัวออกข้าง (No Buy)';
 
-  if (distanceFromEma200Pct >= LUNA_TREND_BUFFER_PCT && ema50 > ema200) {
+  if (priceAboveEma200Passed && bullishEmaAlignPassed) {
     trendState = 'STRONG_UPTREND';
-    trendLabel = 'ขาขึ้นใหญ่แข็งแกร่ง (EMA50 > EMA200)';
+    trendLabel = 'ขาขึ้นใหญ่แข็งแกร่ง (EMA20 > EMA50 > EMA200)';
     trendShortLabel = 'ขาขึ้นใหญ่ (เหนือ EMA 200)';
-  } else if (distanceFromEma200Pct <= -LUNA_TREND_BUFFER_PCT && ema50 < ema200) {
+  } else if (isBelowEma200) {
     trendState = 'STRONG_DOWNTREND';
-    trendLabel = 'ขาลงใหญ่ (EMA50 < EMA200)';
-    trendShortLabel = 'ขาลงใหญ่ (ใต้ EMA 200)';
+    trendLabel = 'รอกลับตัวเป็นขาขึ้น (No Buy Signal)';
+    trendShortLabel = 'รอกลับตัวเป็นขาขึ้น (No Buy Signal)';
   }
 
-  // 2) Signal 1 (BUY):
-  //    MUST be Strong Uptrend + (EMA20 crosses up above EMA50 OR RSI14 < 45 and bouncing up) + Volume > SMA20
-  const ema20CrossUpEma50 = ema20Prev <= ema50Prev && ema20 > ema50;
-  const rsiDipBounce = rsiPrev < LUNA_RSI_DIP_MAX && rsiCurr > rsiPrev;
-  const volumeAboveAvg = volumeSma20 > 0 && currentVolume > volumeSma20;
-  const buyConditionMet =
-    trendState === 'STRONG_UPTREND' && (ema20CrossUpEma50 || rsiDipBounce) && volumeAboveAvg;
+  // Strict Silent Mode: signal is ONLY 'BUY' when all 4 Major Uptrend conditions pass
+  const signal: LunaSignalDirection = allBuyConditionsMet ? 'BUY' : 'NONE';
+  const autoAlertReady = allBuyConditionsMet && !cooldownActive;
 
-  // 3) Signal 2 (SELL / TAKE PROFIT):
-  //    RSI14 >= 75 OR (Price < EMA50 AND Selling Volume >= 1.5x SMA20)
-  const rsiOverboughtSell = rsiCurr >= LUNA_RSI_SELL_MIN;
-  const isSellingPressure = currBar.close < currBar.open || lastPrice < prevClose;
-  const ema50BreakdownSell =
-    lastPrice < ema50 && volumeRatio >= LUNA_SELL_BREAKDOWN_VOL_MULT && isSellingPressure;
-  const sellConditionMet = rsiOverboughtSell || ema50BreakdownSell;
-
-  let signal: LunaSignalDirection = 'NONE';
-  let signalHeadline = 'รอสัญญาณ — ยังไม่เข้าเงื่อนไขเทรนด์ใหญ่ 4H';
+  let signalHeadline = 'โหมดเงียบ — รอครบเงื่อนไขขาขึ้นใหญ่ (No Buy Signal)';
   let signalReason =
-    trendState === 'STRONG_UPTREND'
-      ? 'อยู่ในขาขึ้นใหญ่แล้ว รอ EMA 20 ตัดขึ้น EMA 50 หรือ RSI < 45 เด้งกลับพร้อม Volume > 1.0 เท่า'
-      : trendState === 'STRONG_DOWNTREND'
-      ? 'อยู่ในขาลงใหญ่ (ใต้ EMA 200) งดเข้าซื้อจนกว่าโครงสร้างจะกลับตัวเหนือ EMA 200 ≥ +1.5%'
-      : 'ราคาพักตัวออกข้างหรือแกว่งใกล้เส้น EMA 200 (±1.5%) ระบบกรองงดเทรดเพื่อกันสัญญาณหลอก';
+    'ยังไม่ครบเงื่อนไขทั้ง 4 ข้อ (ระบบสแกนอัตโนมัติจะเงียบไม่ส่งข้อความซ้ำจนกว่าจะผ่านครบทุกข้อ)';
 
-  if (sellConditionMet) {
-    signal = 'SELL';
-    signalHeadline = '🔴 แจ้งเตือนขายทำกำไร LUNA/THB (SELL / TAKE PROFIT)';
-    const reasons: string[] = [];
-    if (rsiOverboughtSell) reasons.push(`RSI (14) พุ่งแตะ ${rsiCurr.toFixed(1)} (≥ ${LUNA_RSI_SELL_MIN})`);
-    if (ema50BreakdownSell) {
-      reasons.push(
-        `ราคาหลุดใต้ EMA 50 (${formatLunaPrice(ema50)}) พร้อม Volume ${volumeRatio.toFixed(2)} เท่า (≥ 1.5x)`
-      );
-    }
-    signalReason = reasons.join(' + ');
-  } else if (buyConditionMet) {
-    signal = 'BUY';
-    signalHeadline = '🟢 แจ้งเตือนเข้าซื้อ LUNA/THB (BUY SIGNAL)';
-    const reasons: string[] = ['Strong Uptrend (เหนือ EMA 200 ≥ +1.5% & EMA50 > EMA200)'];
-    if (ema20CrossUpEma50) reasons.push('EMA 20 ตัดขึ้นเหนือ EMA 50');
-    if (rsiDipBounce) {
-      reasons.push(`RSI (14) ย่อต่ำกว่า ${LUNA_RSI_DIP_MAX} แล้วเด้งกลับ (${rsiPrev.toFixed(1)} → ${rsiCurr.toFixed(1)})`);
-    }
-    reasons.push(`Volume ${volumeRatio.toFixed(2)} เท่าของค่าเฉลี่ย 20 แท่ง`);
-    signalReason = reasons.join(' · ');
+  if (allBuyConditionsMet) {
+    signalHeadline = cooldownActive
+      ? '🟢 ผ่านเงื่อนไข BUY ครบ 4 ข้อ (อยู่ใน Cooldown 24 ชม.)'
+      : '🟢 สัญญาณเข้าซื้อ Spot รอบใหญ่ LUNA/THB (MAJOR BUY)';
+    signalReason = `ราคาเหนือ EMA 200 (+${distanceFromEma200Pct.toFixed(2)}%) · EMA20 > EMA50 > EMA200 · RSI ${rsiCurr.toFixed(1)} (> 55) · Volume ${volumeRatio.toFixed(2)}x (> 1.2x)`;
+  } else if (isBelowEma200) {
+    signalHeadline = 'รอกลับตัวเป็นขาขึ้น (No Buy Signal)';
+    signalReason = `ราคาปัจจุบัน (${formatLunaPrice(lastPrice)} THB) อยู่ใต้ EMA 200 (${formatLunaPrice(ema200)} THB) · โหมดเงียบอัตโนมัติไม่ส่งข้อความจนกว่าจะกลับตัวเป็นขาขึ้นครบทั้ง 4 ข้อ`;
+  } else if (trendState === 'STRONG_UPTREND') {
+    signalHeadline = 'ขาขึ้นใหญ่แล้ว — รอ RSI > 55 และ Volume > 1.2x';
+    signalReason = `ผ่านโครงสร้างขาขึ้นแล้ว แต่ยังไม่ครบแรงส่ง (RSI ${rsiCurr.toFixed(1)}/55 · Vol ${volumeRatio.toFixed(2)}x/1.2x) · โหมดเงียบอัตโนมัติ`;
   }
 
-  const alertKey = signal !== 'NONE' ? `LUNA_4H_${signal}_${currBar.time}` : '';
-  const duplicateBlocked = Boolean(alertKey && lastAlertKey === alertKey);
-  const tradePlan = calculateLunaTradePlan(lastPrice, atr14);
+  const tradePlan = calculateLunaTradePlan(lastPrice);
 
   const filters: LunaEvaluation['filters'] = {
-    majorTrend: {
-      key: 'majorTrend',
-      title: '1. เทรนด์ใหญ่ 4H (EMA 50 / EMA 200 ±1.5%)',
-      passed: trendState === 'STRONG_UPTREND',
-      tone:
-        trendState === 'STRONG_UPTREND'
-          ? 'emerald'
-          : trendState === 'STRONG_DOWNTREND'
-          ? 'rose'
-          : 'amber',
-      summary: trendShortLabel,
-      detail: `ห่าง EMA 200 ${distanceFromEma200Pct >= 0 ? '+' : ''}${distanceFromEma200Pct.toFixed(2)}% · EMA50 ${ema50 > ema200 ? '>' : '≤'} EMA200`
+    priceAboveEma200: {
+      key: 'priceAboveEma200',
+      title: '1. ราคาเหนือ EMA 200 (≥ +1.5%)',
+      passed: priceAboveEma200Passed,
+      tone: priceAboveEma200Passed ? 'emerald' : isBelowEma200 ? 'amber' : 'slate',
+      summary: `${distanceFromEma200Pct >= 0 ? '+' : ''}${distanceFromEma200Pct.toFixed(2)}% จาก EMA 200`,
+      detail: `EMA 200: ${formatLunaPrice(ema200)} THB`
     },
-    buyTrigger: {
-      key: 'buyTrigger',
-      title: '2. จุดเข้าซื้อ 4H (EMA 20×50 / RSI < 45)',
-      passed: ema20CrossUpEma50 || rsiDipBounce,
-      tone: ema20CrossUpEma50 || rsiDipBounce ? 'emerald' : 'slate',
-      summary: ema20CrossUpEma50
-        ? 'EMA 20 ตัดขึ้น EMA 50'
-        : rsiDipBounce
-        ? `RSI เด้งกลับ (${rsiPrev.toFixed(1)} → ${rsiCurr.toFixed(1)})`
-        : `RSI ${rsiPrev.toFixed(1)} → ${rsiCurr.toFixed(1)}`,
+    bullishEmaAlign: {
+      key: 'bullishEmaAlign',
+      title: '2. เรียงตัวขาขึ้น (EMA 20 > 50 > 200)',
+      passed: bullishEmaAlignPassed,
+      tone: bullishEmaAlignPassed ? 'emerald' : 'slate',
+      summary: bullishEmaAlignPassed ? 'Bullish Alignment ครบชุด' : 'ยังไม่เรียงตัวขาขึ้น',
       detail: `EMA20 ${formatLunaPrice(ema20)} · EMA50 ${formatLunaPrice(ema50)}`
     },
-    volumeConfirm: {
-      key: 'volumeConfirm',
-      title: '3. ปริมาณซื้อขาย (Volume vs SMA 20)',
-      passed: volumeAboveAvg,
-      tone: volumeRatio >= 1.5 ? 'emerald' : volumeAboveAvg ? 'emerald' : 'slate',
-      summary: `${volumeRatio.toFixed(2)} เท่าของค่าเฉลี่ย`,
-      detail: `Vol ${formatCompactVolume(currentVolume)} / SMA20 ${formatCompactVolume(volumeSma20)}`
+    rsiMomentum: {
+      key: 'rsiMomentum',
+      title: '3. โมเมนตัม RSI (14) > 55',
+      passed: rsiMomentumPassed,
+      tone: rsiMomentumPassed ? 'emerald' : 'slate',
+      summary: `RSI (14): ${rsiCurr.toFixed(2)}`,
+      detail: rsiMomentumPassed ? 'ผ่านเกณฑ์แรงส่งขาขึ้น (> 55)' : `รอ RSI (14) สูงกว่า ${LUNA_RSI_MIN_BUY}`
     },
-    sellTrigger: {
-      key: 'sellTrigger',
-      title: '4. จุดขายทำกำไร (RSI ≥ 75 / หลุด EMA 50)',
-      passed: sellConditionMet,
-      tone: sellConditionMet ? 'rose' : rsiCurr >= 68 ? 'amber' : 'slate',
-      summary: rsiOverboughtSell
-        ? `RSI Overbought ${rsiCurr.toFixed(1)} ≥ 75`
-        : ema50BreakdownSell
-        ? `หลุด EMA 50 + Vol ${volumeRatio.toFixed(2)}x`
-        : `ปกติ (RSI ${rsiCurr.toFixed(1)})`,
-      detail: `เตือนขายเมื่อ RSI ≥ 75 หรือหลุด EMA 50 + Vol ≥ 1.5x`
+    volumeSurge: {
+      key: 'volumeSurge',
+      title: '4. ปริมาณซื้อขาย (Volume > 1.2x)',
+      passed: volumeSurgePassed,
+      tone: volumeSurgePassed ? 'emerald' : 'slate',
+      summary: `${volumeRatio.toFixed(2)} เท่าของ SMA 20`,
+      detail: `Vol ${formatCompactVolume(currentVolume)} / SMA20 ${formatCompactVolume(volumeSma20)}`
     }
   };
 
@@ -392,30 +342,29 @@ export function evaluateBitkubLuna4H(params: {
     change4H,
     change4HPct,
     ema20,
-    ema20Prev,
     ema50,
-    ema50Prev,
     ema200,
     distanceFromEma200Pct,
+    isBelowEma200,
     rsiPrev,
     rsiCurr,
-    atr14,
     currentVolume,
     volumeSma20,
     volumeRatio,
     trendState,
     trendLabel,
     trendShortLabel,
-    ema20CrossUpEma50,
-    rsiDipBounce,
-    volumeAboveAvg,
-    rsiOverboughtSell,
-    ema50BreakdownSell,
+    priceAboveEma200Passed,
+    bullishEmaAlignPassed,
+    rsiMomentumPassed,
+    volumeSurgePassed,
+    allBuyConditionsMet,
     signal,
+    autoAlertReady,
     signalHeadline,
     signalReason,
-    alertKey,
-    duplicateBlocked,
+    cooldownActive,
+    cooldownRemainingMs,
     tradePlan,
     filters,
     series
@@ -424,32 +373,32 @@ export function evaluateBitkubLuna4H(params: {
 
 export function formatTelegramLunaMessage(params: {
   evaluation: LunaEvaluation;
-  direction?: 'BUY' | 'SELL';
   isManualTest?: boolean;
 }): string {
   const { evaluation, isManualTest = false } = params;
-  const activeDirection: 'BUY' | 'SELL' =
-    params.direction || (evaluation.signal === 'SELL' ? 'SELL' : 'BUY');
-
-  const actionLine =
-    activeDirection === 'BUY' ? '🟢 เข้าซื้อทันที (BUY)' : '🔴 ขายทำกำไร (SELL)';
-
   const thTime = getThailandTimeInfo();
   const { tradePlan } = evaluation;
 
+  const statusLine =
+    evaluation.signal === 'BUY'
+      ? 'คำสั่ง: <b>🟢 เข้าซื้อทันที (SPOT BUY)</b>'
+      : evaluation.isBelowEma200
+      ? 'สถานะ: <b>⏳ รอกลับตัวเป็นขาขึ้น (No Buy Signal)</b>'
+      : 'สถานะ: <b>⏳ โหมดเงียบ — รอครบเงื่อนไขขาขึ้นใหญ่ (No Buy Signal)</b>';
+
   return [
-    `🚨 <b>สัญญาณเทรด LUNA/THB (เทรนด์ใหญ่ 4H)</b>` + (isManualTest ? ' <i>[ทดสอบ]</i>' : ''),
-    `คำสั่ง: <b>${actionLine}</b>`,
+    `🚨 <b>สัญญาณเทรด LUNA/THB (เทรนด์ใหญ่ 4H · Spot Buy-Only)</b>` +
+      (isManualTest ? ' <i>[ทดสอบ]</i>' : ''),
+    statusLine,
     `💰 ราคาล่าสุด: <b>${formatLunaPrice(evaluation.lastPrice)} THB</b>`,
     `🧭 เทรนด์หลัก: <b>${evaluation.trendLabel}</b>`,
     `📊 ค่า RSI (14): <b>${evaluation.rsiCurr.toFixed(2)}</b> | Volume: <b>${evaluation.volumeRatio.toFixed(2)}</b> เท่า`,
-    `🎯 <b>แผนการเทรดแนะนำ:</b>`,
-    `• จุดเข้าซื้อ: <b>${formatLunaPrice(tradePlan.entry)} THB</b>`,
-    `• เป้าขาย 1 (TP1): <b>${formatLunaPrice(tradePlan.tp1)} THB</b> (+${tradePlan.tp1Pct.toFixed(2)}%)`,
-    `• เป้าขาย 2 (TP2): <b>${formatLunaPrice(tradePlan.tp2)} THB</b> (+${tradePlan.tp2Pct.toFixed(2)}%)`,
-    `• จุดตัดขาดทุน (SL): <b>${formatLunaPrice(tradePlan.sl)} THB</b> (${tradePlan.slPct.toFixed(2)}%)`,
+    `🎯 <b>แผนถือ Spot ทำกำไร (TP เดียว +${tradePlan.tpPct}% · ไม่มี SL):</b>`,
+    `• จุดเข้าซื้อ (Entry): <b>${formatLunaPrice(tradePlan.entry)} THB</b>`,
+    `• เป้าขายทำกำไร (TP +${tradePlan.tpPct}%): <b>${formatLunaPrice(tradePlan.tp)} THB</b>`,
+    `• Stop Loss (SL): <b>ไม่มี SL (ถือ Spot)</b>`,
     `━━━━━━━━━━━━━━━━━━`,
-    `📌 <i>เหตุผล: ${evaluation.signalReason}</i>`,
-    `⏱ <i>Bitkub 4H · ${thTime.dateKey} ${thTime.timeText} น. (ATR 14: ${formatLunaPrice(tradePlan.atr14)})</i>`
+    `📌 <i>รายละเอียด: ${evaluation.signalReason}</i>`,
+    `⏱ <i>Bitkub 4H · ${thTime.dateKey} ${thTime.timeText} น. (EMA200: ${formatLunaPrice(evaluation.ema200)} THB · Cooldown ${LUNA_COOLDOWN_HOURS} ชม.)</i>`
   ].join('\n');
 }

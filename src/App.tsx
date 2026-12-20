@@ -43,8 +43,8 @@ const STORAGE_LOGS_KEY = 'megold_9999_macro_logs_v3';
 const STORAGE_LAST_ALERT_KEY = 'megold_9999_macro_last_alert_at_v3';
 const STORAGE_LAST_SELL_ALERT_KEY = 'megold_9999_macro_last_sell_alert_at_v3';
 const STORAGE_MORNING_DATE_KEY = 'megold_9999_macro_last_morning_date_v3';
-const STORAGE_LUNA_LOGS_KEY = 'megold_luna_4h_logs_v1';
-const STORAGE_LUNA_LAST_ALERT_KEY = 'megold_luna_4h_last_alert_key_v1';
+const STORAGE_LUNA_LOGS_KEY = 'megold_luna_4h_logs_v2';
+const STORAGE_LUNA_LAST_BUY_AT_KEY = 'megold_luna_4h_last_buy_at_v2';
 const REFRESH_INTERVAL_SEC = 60;
 
 function loadStoredSettings(): MeGoldSettings {
@@ -148,8 +148,8 @@ export function App() {
   const [isRefreshingLuna, setIsRefreshingLuna] = useState<boolean>(false);
   const [lunaError, setLunaError] = useState<string | null>(null);
   const [lunaLogs, setLunaLogs] = useState<LunaLogEntry[]>(loadStoredLunaLogs);
-  const [lastLunaAlertKey, setLastLunaAlertKey] = useState<string>(() =>
-    loadStoredString(STORAGE_LUNA_LAST_ALERT_KEY)
+  const [lastLunaBuyAlertAt, setLastLunaBuyAlertAt] = useState<number>(() =>
+    loadStoredNumber(STORAGE_LUNA_LAST_BUY_AT_KEY)
   );
 
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
@@ -247,11 +247,11 @@ export function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_LUNA_LAST_ALERT_KEY, lastLunaAlertKey);
+      localStorage.setItem(STORAGE_LUNA_LAST_BUY_AT_KEY, String(lastLunaBuyAlertAt));
     } catch {
       // Ignore
     }
-  }, [lastLunaAlertKey]);
+  }, [lastLunaBuyAlertAt]);
 
   const updateSettings = useCallback((partial: Partial<MeGoldSettings>) => {
     setSettings(prev => ({ ...prev, ...partial }));
@@ -361,14 +361,23 @@ export function App() {
     });
   }, [candles4H, candles1D, quote, usdThb, settings, lastSignalAlertAt, lastSellSignalAlertAt, nowTick]);
 
-  // Bitkub LUNA_THB 4H Strict Major Trend Evaluation
+  // Bitkub LUNA_THB 4H Strict Major Trend Evaluation (Single TP +25%, No SL, 24h Cooldown)
   const lunaEvaluation: LunaEvaluation = useMemo(() => {
     return evaluateBitkubLuna4H({
       candles: lunaCandles,
       liveLastPrice: lunaTicker?.last ?? 0,
-      lastAlertKey: lastLunaAlertKey
+      lastBuyAlertAt: lastLunaBuyAlertAt,
+      nowMs: nowTick
     });
-  }, [lunaCandles, lunaTicker, lastLunaAlertKey]);
+  }, [lunaCandles, lunaTicker, lastLunaBuyAlertAt, nowTick]);
+
+  // Auto-reset LUNA 24h anti-spam cooldown if price resets below EMA 200 (starts clean new cycle)
+  useEffect(() => {
+    if (lunaEvaluation.ready && lunaEvaluation.isBelowEma200 && lastLunaBuyAlertAt > 0) {
+      setLastLunaBuyAlertAt(0);
+      inFlightLunaRef.current = '';
+    }
+  }, [lunaEvaluation.ready, lunaEvaluation.isBelowEma200, lastLunaBuyAlertAt]);
 
   const appendTradeLog = useCallback(
     (params: {
@@ -427,9 +436,7 @@ export function App() {
         trendLabel: evalSnap.trendLabel,
         rsiCurr: evalSnap.rsiCurr,
         volumeRatio: evalSnap.volumeRatio,
-        tp1: evalSnap.tradePlan.tp1,
-        tp2: evalSnap.tradePlan.tp2,
-        sl: evalSnap.tradePlan.sl,
+        tp: evalSnap.tradePlan.tp,
         telegramSent,
         telegramStatus,
         reason
@@ -611,29 +618,30 @@ export function App() {
     showToast
   ]);
 
-  // Automatic Bitkub LUNA/THB 4H Signal Alert (24/7 Crypto) + Anti-Duplicate Bar Guard
+  // Strict Silent Mode Auto-Scanner for Bitkub LUNA/THB 4H:
+  // NEVER auto-sends during downtrend/sideways/No Buy Signal.
+  // ONLY triggers when ALL 4 Major Uptrend Buy conditions pass AND 24h anti-spam cooldown is inactive.
   useEffect(() => {
     if (!lunaEvaluation.ready) return;
-    if (lunaEvaluation.signal === 'NONE') return;
-    if (lunaEvaluation.duplicateBlocked || !lunaEvaluation.alertKey) return;
-    if (inFlightLunaRef.current === lunaEvaluation.alertKey) return;
+    if (!lunaEvaluation.autoAlertReady) return;
 
-    inFlightLunaRef.current = lunaEvaluation.alertKey;
-    setLastLunaAlertKey(lunaEvaluation.alertKey);
+    const cycleKey = `LUNA_4H_BUY_${lunaEvaluation.evaluatedBarTime}`;
+    if (inFlightLunaRef.current === cycleKey) return;
 
-    const direction: 'BUY' | 'SELL' = lunaEvaluation.signal === 'SELL' ? 'SELL' : 'BUY';
+    inFlightLunaRef.current = cycleKey;
+    setLastLunaBuyAlertAt(Date.now());
+
     if (settings.soundEnabled) {
-      playSignalChime(direction === 'BUY' ? 'STRONG_MACRO_BUY' : 'MACRO_SELL');
+      playSignalChime('STRONG_MACRO_BUY');
     }
 
     if (settings.autoTelegramEnabled && hasTelegramConfigured) {
       const msg = formatTelegramLunaMessage({
-        evaluation: lunaEvaluation,
-        direction
+        evaluation: lunaEvaluation
       });
       sendTelegramMessage(msg).then(res => {
         appendLunaLog({
-          type: direction,
+          type: 'BUY',
           evalSnap: lunaEvaluation,
           telegramSent: res.ok,
           telegramStatus: res.message,
@@ -642,19 +650,19 @@ export function App() {
         showToast(
           res.ok,
           res.ok
-            ? `ส่งสัญญาณ Bitkub LUNA/THB (${direction}) เข้า Telegram เรียบร้อยแล้ว`
-            : `พบสัญญาณ LUNA/THB (${direction}) แต่ส่ง Telegram ไม่สำเร็จ: ${res.message}`
+            ? 'ส่งสัญญาณ Bitkub LUNA/THB (SPOT BUY +25% · ไม่มี SL) เข้า Telegram และเริ่ม Cooldown 24 ชม. แล้ว'
+            : `พบสัญญาณ LUNA/THB (SPOT BUY) แต่ส่ง Telegram ไม่สำเร็จ: ${res.message}`
         );
       });
     } else {
       appendLunaLog({
-        type: direction,
+        type: 'BUY',
         evalSnap: lunaEvaluation,
         telegramSent: false,
         telegramStatus: 'ปิดการส่งอัตโนมัติหรือยังไม่ได้ตั้งค่า Telegram',
         reason: lunaEvaluation.signalReason
       });
-      showToast(true, `ตรวจพบสัญญาณ Bitkub LUNA/THB (${direction}) บนกราฟ 4H แล้ว`);
+      showToast(true, 'ตรวจพบสัญญาณ Bitkub LUNA/THB (SPOT BUY ครบ 4 เงื่อนไข) แล้ว');
     }
   }, [
     lunaEvaluation,
@@ -719,33 +727,47 @@ export function App() {
     showToast(res.ok, res.ok ? 'ทดสอบส่งสัญญาณ MACRO SELL (1D Overbought) เข้า Telegram สำเร็จ' : res.message);
   };
 
-  const handleTestLunaAlert = async (direction: 'BUY' | 'SELL') => {
+  const handleTestLunaAlert = async () => {
     if (!lunaEvaluation.ready) return;
     const msg = formatTelegramLunaMessage({
       evaluation: lunaEvaluation,
-      direction,
       isManualTest: true
     });
     const res = await sendTelegramMessage(msg);
     appendLunaLog({
-      type: direction === 'BUY' ? 'TEST_BUY' : 'TEST_SELL',
+      type: 'TEST_BUY',
       evalSnap: lunaEvaluation,
       telegramSent: res.ok,
       telegramStatus: res.message,
-      reason: `ทดสอบส่งแจ้งเตือน Bitkub LUNA/THB (${direction}) ด้วยตนเอง`
+      reason: 'ส่งรายงานทดสอบ Bitkub LUNA/THB (4H Single TP +25% · ไม่มี SL)'
     });
     if (res.ok && settings.soundEnabled) {
-      playSignalChime(direction === 'BUY' ? 'STRONG_MACRO_BUY' : 'MACRO_SELL');
+      playSignalChime('STRONG_MACRO_BUY');
     }
     showToast(
       res.ok,
-      res.ok
-        ? `ทดสอบส่งแจ้งเตือน LUNA/THB (${direction}) เข้า Telegram สำเร็จ`
-        : res.message
+      res.ok ? 'ส่งรายงาน Bitkub LUNA/THB (4H) เข้า Telegram สำเร็จ' : res.message
     );
   };
 
+  // Context-aware Telegram test/report sender based on activeTab
   const handleTestTelegram = async (botToken: string, chatId: string) => {
+    if (activeTab === 'luna') {
+      const msg = formatTelegramLunaMessage({
+        evaluation: lunaEvaluation,
+        isManualTest: true
+      });
+      const res = await sendTelegramMessage(msg, botToken, chatId);
+      appendLunaLog({
+        type: 'TEST_BUY',
+        evalSnap: lunaEvaluation,
+        telegramSent: res.ok,
+        telegramStatus: res.message,
+        reason: 'ส่งรายงาน Bitkub LUNA/THB (4H) ผ่านปุ่ม Telegram ด้านบน'
+      });
+      return res;
+    }
+
     const msg = formatTelegramTestMessage({ evaluation, settings });
     const res = await sendTelegramMessage(msg, botToken, chatId);
     appendTradeLog({
@@ -753,7 +775,7 @@ export function App() {
       evalSnap: evaluation,
       telegramSent: res.ok,
       telegramStatus: res.message,
-      note: 'ทดสอบการเชื่อมต่อ Telegram (Test Telegram)'
+      note: 'ส่งรายงานทดสอบ ME GOLD 99.99% ผ่านปุ่ม Telegram'
     });
     return res;
   };
@@ -881,10 +903,10 @@ export function App() {
             isSendingTelegram={isSendingTelegram}
             onManualRefresh={() => fetchLunaData(false)}
             onTestLunaAlert={handleTestLunaAlert}
-            onResetDuplicateLock={() => {
-              setLastLunaAlertKey('');
+            onResetCooldown={() => {
+              setLastLunaBuyAlertAt(0);
               inFlightLunaRef.current = '';
-              showToast(true, 'รีเซ็ตระบบกันส่งซ้ำ LUNA/THB เรียบร้อยแล้ว');
+              showToast(true, 'รีเซ็ต Cooldown 24 ชม. ของ Bitkub LUNA/THB เรียบร้อยแล้ว');
             }}
             onClearLogs={() => {
               setLunaLogs([]);
@@ -916,6 +938,7 @@ export function App() {
       <TelegramNotifyModal
         isOpen={telegramModalOpen}
         onClose={() => setTelegramModalOpen(false)}
+        activeTab={activeTab}
         settings={settings}
         evaluation={evaluation}
         telegramEnvStatus={telegramEnvStatus}

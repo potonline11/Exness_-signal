@@ -11,10 +11,12 @@ import {
   AlertCircle
 } from 'lucide-react';
 import type { MeGoldEvaluation, MeGoldSettings, TelegramEnvStatus } from '../types/trading';
+import type { AppTab } from './Navbar';
 
 interface TelegramNotifyModalProps {
   isOpen: boolean;
   onClose: () => void;
+  activeTab: AppTab;
   settings: MeGoldSettings;
   evaluation: MeGoldEvaluation;
   telegramEnvStatus: TelegramEnvStatus;
@@ -31,6 +33,7 @@ interface DetectedGroup {
 export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
   isOpen,
   onClose,
+  activeTab,
   settings,
   telegramEnvStatus,
   onUpdateSettings,
@@ -45,9 +48,14 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
 
   if (!isOpen) return null;
 
+  const isLunaTab = activeTab === 'luna';
   const cronUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/api/cron/scan?multiplier=${settings.multiplier}&cooldownHours=${settings.cooldownHours}`
+      ? isLunaTab
+        ? `${window.location.origin}/api/cron/luna`
+        : `${window.location.origin}/api/cron/scan?multiplier=${settings.multiplier}&cooldownHours=${settings.cooldownHours}`
+      : isLunaTab
+      ? '/api/cron/luna'
       : '/api/cron/scan';
 
   const handleTest = async () => {
@@ -112,10 +120,14 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
           <div>
             <h2 id="telegram-modal-title" className="text-base font-bold text-white">
-              ตั้งค่าการแจ้งเตือน Telegram — ME GOLD 99.99% Macro (4H & 1D)
+              {isLunaTab
+                ? 'ตั้งค่าการแจ้งเตือน Telegram — Bitkub LUNA/THB (4H Spot Buy-Only)'
+                : 'ตั้งค่าการแจ้งเตือน Telegram — ME GOLD 99.99% Macro (4H & 1D)'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              แจ้งเตือน STRONG MACRO BUY (+10% / +20%) จันทร์–ศุกร์ · ปุ่ม Test Telegram ใช้งานได้ตลอดเวลา
+              {isLunaTab
+                ? 'ส่งรายงาน LUNA/THB 4H (TP เดียว +25% · ไม่มี SL · โหมดเงียบอัตโนมัติ + Cooldown 24 ชม.)'
+                : 'แจ้งเตือน STRONG MACRO BUY (+10% / +20%) จันทร์–ศุกร์ · ปุ่มทดสอบใช้งานได้ตลอดเวลา'}
             </p>
           </div>
           <button
@@ -242,10 +254,20 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
               type="button"
               onClick={handleTest}
               disabled={testing}
-              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              className={`flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-950 rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                isLunaTab
+                  ? 'bg-emerald-400 hover:bg-emerald-300'
+                  : 'bg-amber-400 hover:bg-amber-300'
+              }`}
             >
               <Send className="w-4 h-4" />
-              <span>{testing ? 'กำลังส่งข้อความทดสอบ...' : 'Test Telegram'}</span>
+              <span>
+                {testing
+                  ? 'กำลังส่งข้อความทดสอบ...'
+                  : isLunaTab
+                  ? 'ส่งรายงาน LUNA/THB (4H)'
+                  : 'ส่งรายงาน ME GOLD 99.99%'}
+              </span>
             </button>
             <button
               type="button"

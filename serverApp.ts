@@ -23,12 +23,12 @@ const notificationLogs: Array<{
   target: string;
 }> = [];
 
-// Warm-instance server cron state (independent 24h Buy & Sell cooldowns + 1x/weekday morning report + LUNA 4H bar lock)
+// Warm-instance server cron state (independent 24h Buy & Sell cooldowns + 1x/weekday morning report + LUNA 24h cooldown)
 const cronState = {
   lastSignalAlertAt: 0,
   lastSellSignalAlertAt: 0,
   lastMorningReportDate: '',
-  lastLunaAlertKey: ''
+  lastLunaBuyAlertAt: 0
 };
 
 let cachedLunaPayload: {
@@ -924,38 +924,37 @@ export function createApiApp(): express.Express {
       const evaluation = evaluateBitkubLuna4H({
         candles,
         liveLastPrice: ticker.last,
-        lastAlertKey: cronState.lastLunaAlertKey
+        lastBuyAlertAt: cronState.lastLunaBuyAlertAt
       });
+
+      // Reset server cooldown lock automatically if price drops below EMA 200
+      if (evaluation.ready && evaluation.isBelowEma200 && cronState.lastLunaBuyAlertAt > 0) {
+        cronState.lastLunaBuyAlertAt = 0;
+      }
 
       const { envBotToken, envChatId } = getEnvTelegramCredentials();
       const canNotifyTelegram = notifyMode !== 'none' && Boolean(envBotToken && envChatId);
 
-      let dispatchResult: Record<string, unknown> = { skipped: true };
+      // Strict Silent Mode: NEVER auto-send unless ALL 4 Major Uptrend Buy conditions pass AND 24h cooldown is inactive
+      let dispatchResult: Record<string, unknown> = {
+        skipped: true,
+        reason: evaluation.cooldownActive
+          ? '24h anti-spam cooldown active'
+          : 'Silent mode: Major Uptrend Buy conditions not met'
+      };
       const shouldSend =
-        evaluation.ready &&
-        ((evaluation.signal !== 'NONE' && !evaluation.duplicateBlocked) ||
-          forceType === 'BUY' ||
-          forceType === 'SELL');
+        evaluation.ready && (evaluation.autoAlertReady || forceType === 'BUY');
 
       if (shouldSend) {
-        const direction: 'BUY' | 'SELL' =
-          forceType === 'BUY'
-            ? 'BUY'
-            : forceType === 'SELL'
-            ? 'SELL'
-            : evaluation.signal === 'SELL'
-            ? 'SELL'
-            : 'BUY';
         if (canNotifyTelegram) {
           const msg = formatTelegramLunaMessage({
             evaluation,
-            direction,
-            isManualTest: forceType === 'BUY' || forceType === 'SELL'
+            isManualTest: forceType === 'BUY'
           });
           const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
           dispatchResult = tgRes.body;
-          if (tgRes.body.success && forceType !== 'BUY' && forceType !== 'SELL' && evaluation.alertKey) {
-            cronState.lastLunaAlertKey = evaluation.alertKey;
+          if (tgRes.body.success && forceType !== 'BUY') {
+            cronState.lastLunaBuyAlertAt = Date.now();
           }
         } else {
           dispatchResult = {
@@ -970,6 +969,8 @@ export function createApiApp(): express.Express {
         exchange: 'Bitkub',
         symbol: 'LUNA_THB',
         timeframe: '4H',
+        strategyMode: 'SPOT_BUY_ONLY_SINGLE_TP_25_NO_SL',
+        silentMode: true,
         barsCount: evaluation.barsCount,
         lastPrice: evaluation.lastPrice,
         trendState: evaluation.trendState,
@@ -981,12 +982,19 @@ export function createApiApp(): express.Express {
           distanceFromEma200Pct: evaluation.distanceFromEma200Pct,
           rsiPrev: evaluation.rsiPrev,
           rsiCurr: evaluation.rsiCurr,
-          atr14: evaluation.atr14,
           volumeRatio: evaluation.volumeRatio
+        },
+        conditions: {
+          priceAboveEma200: evaluation.priceAboveEma200Passed,
+          bullishEmaAlign: evaluation.bullishEmaAlignPassed,
+          rsiMomentum: evaluation.rsiMomentumPassed,
+          volumeSurge: evaluation.volumeSurgePassed
         },
         tradePlan: evaluation.tradePlan,
         signal: evaluation.signal,
-        duplicateBlocked: evaluation.duplicateBlocked,
+        autoAlertReady: evaluation.autoAlertReady,
+        cooldownActive: evaluation.cooldownActive,
+        cooldownRemainingMs: evaluation.cooldownRemainingMs,
         dispatch: dispatchResult,
         checkedAt: new Date().toISOString()
       });

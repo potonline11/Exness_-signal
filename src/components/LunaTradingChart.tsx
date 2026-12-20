@@ -112,10 +112,8 @@ export const LunaTradingChart: React.FC<LunaTradingChartProps> = ({
     }
 
     if (showPlanLines && evaluation.ready) {
-      const { tp1, tp2, sl } = evaluation.tradePlan;
-      if (tp2 > 0) maxP = Math.max(maxP, tp2);
-      if (tp1 > 0) maxP = Math.max(maxP, tp1);
-      if (sl > 0) minP = Math.min(minP, sl);
+      const { tp } = evaluation.tradePlan;
+      if (tp > 0) maxP = Math.max(maxP, tp);
     }
 
     if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) {
@@ -247,33 +245,17 @@ export const LunaTradingChart: React.FC<LunaTradingChartProps> = ({
     }
     drawEmaLine(sliceEma200, '#f97316', 2.2); // EMA 200 orange
 
-    // ATR(14) TP1 / TP2 / SL dashed lines
+    // Spot Buy-Only Single TP (+25%) dashed line (NO Stop Loss)
     if (showPlanLines && evaluation.ready) {
-      const { tp2, tp1, sl } = evaluation.tradePlan;
+      const { tp } = evaluation.tradePlan;
       const levels = [
         {
-          price: tp2,
-          tag: 'TP2',
-          label: `TP2 ${formatLunaPrice(tp2)}`,
-          lineColor: 'rgba(34, 197, 94, 0.9)',
-          badgeBg: '#15803d',
-          dash: [6, 4]
-        },
-        {
-          price: tp1,
-          tag: 'TP1',
-          label: `TP1 ${formatLunaPrice(tp1)}`,
-          lineColor: 'rgba(16, 185, 129, 0.85)',
+          price: tp,
+          tag: 'TP',
+          label: `TP ${formatLunaPrice(tp)}`,
+          lineColor: 'rgba(16, 185, 129, 0.9)',
           badgeBg: '#047857',
-          dash: [4, 4]
-        },
-        {
-          price: sl,
-          tag: 'SL',
-          label: `SL ${formatLunaPrice(sl)}`,
-          lineColor: 'rgba(244, 63, 94, 0.88)',
-          badgeBg: '#be123c',
-          dash: [5, 4]
+          dash: [6, 4]
         }
       ].filter(l => l.price > 0);
 
@@ -445,7 +427,7 @@ export const LunaTradingChart: React.FC<LunaTradingChartProps> = ({
                 : 'bg-[#0b0f17] border-slate-700 text-slate-400 hover:text-slate-200'
             }`}
           >
-            TP1 / TP2 / SL
+            TP +25%
           </button>
 
           <button
