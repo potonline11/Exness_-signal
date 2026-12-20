@@ -209,69 +209,124 @@ export const TradeLogView: React.FC<TradeLogViewProps> = ({ logs, onClearLogs })
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-800 bg-[#0d131f] text-xs font-semibold text-slate-400">
-                  <th className="py-3 px-4 whitespace-nowrap">เวลาไทย (Asia/Bangkok)</th>
-                  <th className="py-3 px-4 whitespace-nowrap">ประเภท</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">ราคาทอง 99.99% (บาท)</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">TP1 (+10%)</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">TP2 (+20%)</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">1D RSI</th>
-                  <th className="py-3 px-4 text-right whitespace-nowrap">4H RSI</th>
-                  <th className="py-3 px-4 whitespace-nowrap">Telegram</th>
-                  <th className="py-3 px-4">หมายเหตุ</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/80 text-xs">
-                {filteredLogs.map(entry => (
-                  <tr key={entry.id} className="hover:bg-slate-800/35 transition-colors">
-                    <td className="py-3 px-4 font-mono-numbers text-slate-300 whitespace-nowrap">
+          <>
+            {/* Mobile Card List (zero horizontal scroll) */}
+            <div className="md:hidden divide-y divide-slate-800/80">
+              {filteredLogs.map(entry => (
+                <div key={entry.id} className="p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    {getTypeBadge(entry.type)}
+                    <span className="font-mono-numbers text-[11px] text-slate-400">
                       {entry.thailandTime}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">{getTypeBadge(entry.type)}</td>
-                    <td className="py-3 px-4 text-right font-mono-numbers font-bold text-amber-300 whitespace-nowrap">
-                      {formatThaiCurrency(entry.thaiGoldPrice ?? 0)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-emerald-400 whitespace-nowrap">
-                      {entry.type === 'MACRO_SELL' ? '—' : formatThaiCurrency(entry.tp1Baht ?? 0)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-emerald-300 font-semibold whitespace-nowrap">
-                      {entry.type === 'MACRO_SELL' ? '—' : formatThaiCurrency(entry.tp2Baht ?? 0)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-rose-300 whitespace-nowrap">
-                      {entry.rsiPrev1D != null && entry.rsiCurr1D != null
-                        ? `${entry.rsiPrev1D.toFixed(1)} → ${entry.rsiCurr1D.toFixed(1)}`
-                        : '—'}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-numbers text-slate-200 whitespace-nowrap">
-                      {(entry.rsiPrev4H ?? 0).toFixed(1)} → {(entry.rsiCurr4H ?? 0).toFixed(1)}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      {entry.telegramSent ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          ส่งสำเร็จ
-                        </span>
-                      ) : (
-                        <span
-                          className="inline-flex items-center gap-1 text-rose-400 font-medium"
-                          title={entry.telegramStatus}
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          ไม่สำเร็จ
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-slate-400 max-w-[260px] truncate" title={entry.note}>
-                      {entry.note}
-                    </td>
+                    </span>
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-base font-bold font-mono-numbers text-amber-300">
+                      {formatThaiCurrency(entry.thaiGoldPrice ?? 0)} บาท
+                    </span>
+                    {entry.telegramSent ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        ส่ง Telegram แล้ว
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-rose-400 font-medium">
+                        <XCircle className="w-3.5 h-3.5" />
+                        ไม่สำเร็จ
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] font-mono-numbers text-slate-300">
+                    <div>
+                      <span className="text-slate-500">TP1/TP2: </span>
+                      {entry.type === 'MACRO_SELL'
+                        ? '—'
+                        : `${formatThaiCurrency(entry.tp1Baht ?? 0)} / ${formatThaiCurrency(entry.tp2Baht ?? 0)}`}
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-500">1D RSI: </span>
+                      <span className="text-rose-300">
+                        {entry.rsiPrev1D != null && entry.rsiCurr1D != null
+                          ? `${entry.rsiPrev1D.toFixed(1)}→${entry.rsiCurr1D.toFixed(1)}`
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {entry.note && (
+                    <p className="text-[11px] text-slate-400 leading-relaxed">{entry.note}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Full Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-[#0d131f] text-xs font-semibold text-slate-400">
+                    <th className="py-3 px-4 whitespace-nowrap">เวลาไทย (Asia/Bangkok)</th>
+                    <th className="py-3 px-4 whitespace-nowrap">ประเภท</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">ราคาทอง 99.99% (บาท)</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">TP1 (+10%)</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">TP2 (+20%)</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">1D RSI</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">4H RSI</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Telegram</th>
+                    <th className="py-3 px-4">หมายเหตุ</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 text-xs">
+                  {filteredLogs.map(entry => (
+                    <tr key={entry.id} className="hover:bg-slate-800/35 transition-colors">
+                      <td className="py-3 px-4 font-mono-numbers text-slate-300 whitespace-nowrap">
+                        {entry.thailandTime}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">{getTypeBadge(entry.type)}</td>
+                      <td className="py-3 px-4 text-right font-mono-numbers font-bold text-amber-300 whitespace-nowrap">
+                        {formatThaiCurrency(entry.thaiGoldPrice ?? 0)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono-numbers text-emerald-400 whitespace-nowrap">
+                        {entry.type === 'MACRO_SELL' ? '—' : formatThaiCurrency(entry.tp1Baht ?? 0)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono-numbers text-emerald-300 font-semibold whitespace-nowrap">
+                        {entry.type === 'MACRO_SELL' ? '—' : formatThaiCurrency(entry.tp2Baht ?? 0)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono-numbers text-rose-300 whitespace-nowrap">
+                        {entry.rsiPrev1D != null && entry.rsiCurr1D != null
+                          ? `${entry.rsiPrev1D.toFixed(1)} → ${entry.rsiCurr1D.toFixed(1)}`
+                          : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono-numbers text-slate-200 whitespace-nowrap">
+                        {(entry.rsiPrev4H ?? 0).toFixed(1)} → {(entry.rsiCurr4H ?? 0).toFixed(1)}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {entry.telegramSent ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            ส่งสำเร็จ
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 text-rose-400 font-medium"
+                            title={entry.telegramStatus}
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            ไม่สำเร็จ
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-slate-400 max-w-[260px] truncate" title={entry.note}>
+                        {entry.note}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </section>

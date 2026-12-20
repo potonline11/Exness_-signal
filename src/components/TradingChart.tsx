@@ -11,7 +11,7 @@ interface TradingChartProps {
 }
 
 type ChartTimeframe = '4H' | '1D';
-type VisibleCount = 60 | 90 | 140 | 200;
+type VisibleCount = 45 | 90 | 140 | 200;
 
 export const TradingChart: React.FC<TradingChartProps> = ({
   candles4H,
@@ -23,19 +23,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [timeframe, setTimeframe] = useState<ChartTimeframe>('4H');
-  const [visibleCount, setVisibleCount] = useState<VisibleCount>(90);
+  const [visibleCount, setVisibleCount] = useState<VisibleCount>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 45 : 90
+  );
   const [showEma50, setShowEma50] = useState<boolean>(true);
   const [showTargets, setShowTargets] = useState<boolean>(true);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [dimensions, setDimensions] = useState({ width: 800, height: 420 });
+  const [dimensions, setDimensions] = useState({ width: 340, height: 320 });
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver(entries => {
       for (const entry of entries) {
-        const w = Math.max(300, Math.floor(entry.contentRect.width));
-        const h = Math.max(340, Math.floor(entry.contentRect.height));
+        const w = Math.max(260, Math.floor(entry.contentRect.width));
+        const minH = w < 520 ? 290 : 360;
+        const h = Math.max(minH, Math.floor(entry.contentRect.height));
         setDimensions({ width: w, height: h });
       }
     });
@@ -73,10 +76,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     ctx.fillStyle = '#0d131f';
     ctx.fillRect(0, 0, width, height);
 
-    const padLeft = 14;
-    const padRight = 88;
-    const padTop = 20;
-    const padBottom = 30;
+    const isCompact = width < 520;
+    const padLeft = isCompact ? 8 : 14;
+    const padRight = isCompact ? 66 : 88;
+    const padTop = 18;
+    const padBottom = 28;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
 
@@ -347,9 +351,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
 
     // X-axis Thailand timestamps
-    const labelEvery = Math.max(1, Math.floor(sliceCandles.length / 6));
+    const tickDivisor = isCompact ? 3 : 6;
+    const labelEvery = Math.max(1, Math.floor(sliceCandles.length / tickDivisor));
     ctx.fillStyle = '#64748b';
-    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.font = isCompact ? '9.5px "JetBrains Mono", monospace' : '10px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     for (let i = 0; i < sliceCandles.length; i += labelEvery) {
       const thDate = new Date(sliceCandles[i].time + 7 * 3600 * 1000);
@@ -393,11 +398,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     evaluation.tradePlan
   ]);
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const padLeft = 14;
-    const padRight = 88;
+  const updatePointerIdx = (clientX: number, rect: DOMRect) => {
+    const x = clientX - rect.left;
+    const isCompact = dimensions.width < 520;
+    const padLeft = isCompact ? 8 : 14;
+    const padRight = isCompact ? 66 : 88;
     const plotW = dimensions.width - padLeft - padRight;
     if (x < padLeft || x > dimensions.width - padRight || sliceCandles.length === 0) {
       setHoverIdx(null);
@@ -408,6 +413,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       Math.max(0, Math.floor(((x - padLeft) / plotW) * sliceCandles.length))
     );
     setHoverIdx(idx);
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    updatePointerIdx(e.clientX, e.currentTarget.getBoundingClientRect());
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length > 0) {
+      updatePointerIdx(e.touches[0].clientX, e.currentTarget.getBoundingClientRect());
+    }
   };
 
   const activeIdx =
@@ -506,7 +521,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           </button>
 
           <div className="flex items-center bg-[#0b0f17] border border-slate-800 rounded-md p-0.5">
-            {([60, 90, 140, 200] as VisibleCount[]).map(cnt => (
+            {([45, 90, 140, 200] as VisibleCount[]).map(cnt => (
               <button
                 key={cnt}
                 type="button"
@@ -526,7 +541,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       {/* Live OHLC (THB) + XAU/FX Inspection Bar */}
       {activeBar && (
-        <div className="px-4 py-2 bg-[#0d131f] border-b border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-numbers text-slate-300">
+        <div className="px-3 sm:px-4 py-2 bg-[#0d131f] border-b border-slate-800/80 flex flex-wrap items-center gap-x-3 sm:gap-x-4 gap-y-1 text-[11px] sm:text-xs font-mono-numbers text-slate-300">
           <span className="text-slate-400">
             [{timeframe}]{' '}
             {(() => {
@@ -565,9 +580,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       )}
 
       {/* Canvas Container */}
-      <div ref={containerRef} className="relative flex-1 min-h-[380px] w-full">
+      <div ref={containerRef} className="relative flex-1 min-h-[290px] sm:min-h-[380px] w-full">
         {isLoading && sliceCandles.length === 0 ? (
-          <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400">
+          <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400 px-4 text-center">
             กำลังโหลดข้อมูลกราฟทองคำแท่ง 99.99% ระดับ 4H และ 1D...
           </div>
         ) : (
@@ -575,7 +590,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             ref={canvasRef}
             onMouseMove={handleMouseMove}
             onMouseLeave={() => setHoverIdx(null)}
-            className="block w-full h-full cursor-crosshair"
+            onTouchStart={handleTouchMove}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={() => setHoverIdx(null)}
+            className="block w-full h-full cursor-crosshair touch-pan-y"
           />
         )}
       </div>

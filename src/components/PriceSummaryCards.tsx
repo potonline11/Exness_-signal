@@ -43,24 +43,24 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
   const isPositive = change1h >= 0;
 
   return (
-    <section className="grid grid-cols-1 md:grid-cols-3 gap-4" aria-label="ราคาตลาดแบบ Real-time">
-      {/* Card 1: ME GOLD Thai Gold 96.5% Price (Primary Focal Anchor) */}
-      <div className="bg-[#111827] border border-amber-500/35 rounded-xl p-5 flex flex-col justify-between gap-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
+    <section className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4" aria-label="ราคาตลาดแบบ Real-time">
+      {/* Card 1: ME GOLD Thai Gold 99.99% Price (Primary Focal Anchor) */}
+      <div className="bg-[#111827] border border-amber-500/35 rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 sm:gap-4">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
             <p className="text-xs font-medium text-amber-400">
               ราคาทองคำแท่ง 99.99% ME GOLD ประมาณ (บาท)
             </p>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
               มาตรฐานสากล 99.99% · XAUUSD × USD/THB × ตัวคูณ
             </p>
           </div>
-          <span className="text-xs font-mono-numbers text-slate-400 whitespace-nowrap">
+          <span className="text-[11px] sm:text-xs font-mono-numbers text-slate-400 whitespace-nowrap shrink-0">
             Macro 4H & 1D
           </span>
         </div>
 
-        <div className="flex items-baseline gap-2.5 flex-wrap">
+        <div className="flex items-baseline gap-2 flex-wrap">
           <span className="text-3xl sm:text-4xl font-bold font-mono-numbers tracking-tight text-amber-300">
             {evaluation.thaiGoldPrice > 0 ? formatThaiCurrency(evaluation.thaiGoldPrice) : '--,---'}
           </span>
@@ -95,14 +95,14 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
               max="2.0"
               value={multDraft}
               onChange={e => handleMultiplierChange(e.target.value)}
-              className="w-24 px-2.5 py-1.5 text-right text-sm font-mono-numbers font-semibold bg-[#0b0f17] border border-slate-700 focus:border-amber-400 rounded-md text-amber-200 focus:outline-none"
+              className="w-28 sm:w-24 px-2.5 py-1.5 min-h-[40px] sm:min-h-0 text-right text-base sm:text-sm font-mono-numbers font-semibold bg-[#0b0f17] border border-slate-700 focus:border-amber-400 rounded-md text-amber-200 focus:outline-none"
             />
             {multiplier !== DEFAULT_MULTIPLIER_9999 && (
               <button
                 type="button"
                 onClick={() => onChangeMultiplier(DEFAULT_MULTIPLIER_9999)}
                 title={`รีเซ็ตตัวคูณ 99.99% เป็น ${DEFAULT_MULTIPLIER_9999}`}
-                className="p-1.5 text-slate-400 hover:text-amber-300 border border-slate-700 hover:border-amber-500/50 rounded-md transition-colors cursor-pointer"
+                className="p-2 sm:p-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 flex items-center justify-center text-slate-400 hover:text-amber-300 border border-slate-700 hover:border-amber-500/50 rounded-md transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -112,32 +112,32 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
       </div>
 
       {/* Card 2: XAUUSD Spot Price */}
-      <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
+      <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 sm:gap-4">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
             <p className="text-xs font-medium text-slate-300">ราคา XAUUSD ($)</p>
-            <p className="text-xs text-slate-400 mt-0.5 truncate max-w-[230px]">
-              {quote?.source || 'Gold Spot / Futures (1H)'}
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5 truncate">
+              {quote?.source || 'Gold Spot / Futures (4H & 1D)'}
             </p>
           </div>
           <button
             type="button"
             onClick={onManualRefresh}
             disabled={isRefreshing}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white bg-[#0b0f17] border border-slate-700 hover:border-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-2 sm:px-2.5 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium text-slate-300 hover:text-white bg-[#0b0f17] border border-slate-700 hover:border-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span>อัปเดต</span>
           </button>
         </div>
 
-        <div className="flex items-baseline gap-3">
-          <span className="text-3xl sm:text-4xl font-bold font-mono-numbers tracking-tight text-white">
+        <div className="flex items-baseline gap-2.5 flex-wrap">
+          <span className="text-2xl sm:text-4xl font-bold font-mono-numbers tracking-tight text-white">
             {evaluation.xauUsdPrice > 0 ? `$${evaluation.xauUsdPrice.toFixed(2)}` : '$--,---.--'}
           </span>
           {quote && (
             <span
-              className={`text-sm font-mono-numbers font-semibold ${
+              className={`text-xs sm:text-sm font-mono-numbers font-semibold ${
                 isPositive ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
@@ -148,7 +148,7 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
           )}
         </div>
 
-        <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
+        <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] sm:text-xs text-slate-400">
           <span>ข้อมูล 4H: {evaluation.bars4HCount} แท่ง · 1D: {evaluation.bars1DCount} แท่ง</span>
           <span className="font-mono-numbers">
             รีเฟรชอัตโนมัติใน {secondsToNextRefresh} วิ
@@ -157,27 +157,27 @@ export const PriceSummaryCards: React.FC<PriceSummaryCardsProps> = ({
       </div>
 
       {/* Card 3: USD/THB Exchange Rate */}
-      <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
+      <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 sm:gap-4">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
             <p className="text-xs font-medium text-slate-300">ค่าเงินบาท (USD/THB)</p>
-            <p className="text-xs text-slate-400 mt-0.5 truncate max-w-[230px]">
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5 truncate">
               {usdThb?.source || 'อัตราแลกเปลี่ยน Real-time'}
             </p>
           </div>
-          <span className="text-xs font-mono-numbers text-slate-400 whitespace-nowrap">
+          <span className="text-xs font-mono-numbers text-slate-400 whitespace-nowrap shrink-0">
             UTC+7
           </span>
         </div>
 
-        <div className="flex items-baseline gap-2.5">
-          <span className="text-3xl sm:text-4xl font-bold font-mono-numbers tracking-tight text-white">
+        <div className="flex items-baseline gap-2">
+          <span className="text-2xl sm:text-4xl font-bold font-mono-numbers tracking-tight text-white">
             {evaluation.usdThbRate > 0 ? evaluation.usdThbRate.toFixed(3) : '--.---'}
           </span>
-          <span className="text-sm font-medium text-slate-400">บาท / USD</span>
+          <span className="text-xs sm:text-sm font-medium text-slate-400">บาท / USD</span>
         </div>
 
-        <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
+        <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] sm:text-xs text-slate-400">
           <span>เวลาไทย (Asia/Bangkok)</span>
           <span className="font-mono-numbers text-slate-200">
             วัน{evaluation.thailandDayName} {evaluation.thailandDateKey} · {evaluation.thailandTimeText} น.

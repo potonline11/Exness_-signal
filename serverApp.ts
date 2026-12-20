@@ -1,6 +1,7 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import type { Candle, MeGoldSettings, UsdThbQuote, XauSpotQuote } from './src/types/trading.js';
+import type { LunaCandle, LunaTickerQuote } from './src/types/luna.js';
 import {
   DEFAULT_MEGOLD_SETTINGS,
   DEFAULT_MULTIPLIER_9999,
@@ -10,6 +11,7 @@ import {
   formatTelegramMorningReport,
   getThailandTimeInfo
 } from './src/utils/meGoldEngine.js';
+import { evaluateBitkubLuna4H, formatTelegramLunaMessage } from './src/utils/lunaEngine.js';
 
 dotenv.config();
 
@@ -21,12 +23,19 @@ const notificationLogs: Array<{
   target: string;
 }> = [];
 
-// Warm-instance server cron state (independent 24h Buy & Sell cooldowns + 1x/weekday morning report)
+// Warm-instance server cron state (independent 24h Buy & Sell cooldowns + 1x/weekday morning report + LUNA 4H bar lock)
 const cronState = {
   lastSignalAlertAt: 0,
   lastSellSignalAlertAt: 0,
-  lastMorningReportDate: ''
+  lastMorningReportDate: '',
+  lastLunaAlertKey: ''
 };
+
+let cachedLunaPayload: {
+  candles: LunaCandle[];
+  ticker: LunaTickerQuote;
+  fetchedAt: number;
+} | null = null;
 
 // Cached live USD/THB exchange rate (refreshed every 60s)
 let cachedUsdThb: UsdThbQuote = {
@@ -595,6 +604,150 @@ function parseCronSettings(query: Record<string, unknown>): MeGoldSettings {
   };
 }
 
+// Fetch live Bitkub LUNA_THB 4H (resolution=240, >= 250 bars) + live ticker server-side (zero CORS issues)
+async function fetchBitkubLuna4HData(): Promise<{
+  candles: LunaCandle[];
+  ticker: LunaTickerQuote;
+}> {
+  const nowMs = Date.now();
+  if (cachedLunaPayload && nowMs - cachedLunaPayload.fetchedAt < 15_000) {
+    return {
+      candles: cachedLunaPayload.candles,
+      ticker: cachedLunaPayload.ticker
+    };
+  }
+
+  const nowSec = Math.floor(nowMs / 1000);
+  // Request 320 bars of 4H (240 minutes) so EMA 200 has abundant warmup
+  const fromSec = nowSec - 320 * 4 * 3600;
+  const historyUrl = `https://api.bitkub.com/tradingview/history?symbol=LUNA_THB&resolution=240&from=${fromSec}&to=${nowSec}`;
+  const tickerUrl = 'https://api.bitkub.com/api/v3/market/ticker';
+
+  const [histRes, tickerRes] = await Promise.all([
+    fetch(historyUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'MEGoldLunaScanner/1.0' },
+      signal: AbortSignal.timeout(7000)
+    }),
+    fetch(tickerUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'MEGoldLunaScanner/1.0' },
+      signal: AbortSignal.timeout(5000)
+    }).catch(() => null)
+  ]);
+
+  if (!histRes.ok) {
+    throw new Error(`Bitkub API ตอบกลับสถานะ HTTP ${histRes.status}`);
+  }
+
+  const histData = (await histRes.json()) as {
+    s?: string;
+    t?: number[];
+    o?: number[];
+    h?: number[];
+    l?: number[];
+    c?: number[];
+    v?: number[];
+  };
+
+  if (
+    histData?.s !== 'ok' ||
+    !Array.isArray(histData.t) ||
+    !Array.isArray(histData.c) ||
+    histData.c.length === 0
+  ) {
+    throw new Error('ไม่สามารถดึงข้อมูลแท่งเทียน 4H ของ LUNA_THB จาก Bitkub ได้');
+  }
+
+  const len = Math.min(
+    histData.t.length,
+    histData.o?.length ?? 0,
+    histData.h?.length ?? 0,
+    histData.l?.length ?? 0,
+    histData.c.length,
+    histData.v?.length ?? 0
+  );
+
+  const candles: LunaCandle[] = [];
+  for (let i = 0; i < len; i++) {
+    const tSec = Number(histData.t[i]);
+    const open = Number(histData.o?.[i]);
+    const high = Number(histData.h?.[i]);
+    const low = Number(histData.l?.[i]);
+    const close = Number(histData.c[i]);
+    const volume = Number(histData.v?.[i]);
+    if (
+      Number.isFinite(tSec) &&
+      Number.isFinite(open) &&
+      Number.isFinite(high) &&
+      Number.isFinite(low) &&
+      Number.isFinite(close) &&
+      Number.isFinite(volume) &&
+      close > 0
+    ) {
+      candles.push({
+        time: tSec * 1000,
+        open,
+        high: Math.max(high, open, close),
+        low: Math.min(low, open, close),
+        close,
+        volume: Math.max(0, volume)
+      });
+    }
+  }
+
+  candles.sort((a, b) => a.time - b.time);
+  const slicedCandles = candles.slice(-300);
+  const lastCandle = slicedCandles[slicedCandles.length - 1];
+
+  let ticker: LunaTickerQuote = {
+    symbol: 'LUNA_THB',
+    last: lastCandle?.close ?? 0,
+    highestBid: lastCandle?.close ?? 0,
+    lowestAsk: lastCandle?.close ?? 0,
+    high24h: lastCandle?.high ?? 0,
+    low24h: lastCandle?.low ?? 0,
+    percentChange: 0,
+    baseVolume: lastCandle?.volume ?? 0,
+    quoteVolume: 0,
+    source: 'Bitkub TradingView History (4H)',
+    updatedAt: nowMs
+  };
+
+  if (tickerRes && tickerRes.ok) {
+    const tickerList = await tickerRes.json().catch(() => null);
+    if (Array.isArray(tickerList)) {
+      const lunaRow = tickerList.find(
+        (item: { symbol?: string }) => String(item?.symbol || '').toUpperCase() === 'LUNA_THB'
+      );
+      if (lunaRow) {
+        const last = Number(lunaRow.last);
+        if (Number.isFinite(last) && last > 0) {
+          ticker = {
+            symbol: 'LUNA_THB',
+            last,
+            highestBid: Number(lunaRow.highest_bid) || last,
+            lowestAsk: Number(lunaRow.lowest_ask) || last,
+            high24h: Number(lunaRow.high_24_hr) || last,
+            low24h: Number(lunaRow.low_24_hr) || last,
+            percentChange: Number(lunaRow.percent_change) || 0,
+            baseVolume: Number(lunaRow.base_volume) || 0,
+            quoteVolume: Number(lunaRow.quote_volume) || 0,
+            source: 'Bitkub Live Market API (LUNA_THB)',
+            updatedAt: nowMs
+          };
+        }
+      }
+    }
+  }
+
+  cachedLunaPayload = {
+    candles: slicedCandles,
+    ticker,
+    fetchedAt: nowMs
+  };
+
+  return { candles: slicedCandles, ticker };
+}
+
 export function createApiApp(): express.Express {
   const app = express();
 
@@ -717,6 +870,128 @@ export function createApiApp(): express.Express {
       });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'ดึงข้อมูลราคาตลาดไม่สำเร็จ';
+      return res.status(502).json({ success: false, error: msg });
+    }
+  });
+
+  // API: Bitkub LUNA_THB 4H Market Data (250+ bars + live ticker)
+  app.get('/api/market/bitkub-luna', async (_req, res) => {
+    try {
+      const { candles, ticker } = await fetchBitkubLuna4HData();
+      return res.json({
+        success: true,
+        exchange: 'Bitkub',
+        symbol: 'LUNA_THB',
+        timeframe: '4H',
+        resolution: 240,
+        barsCount: candles.length,
+        ticker,
+        candles,
+        fetchedAt: new Date().toISOString()
+      });
+    } catch (error: unknown) {
+      const msg =
+        error instanceof Error ? error.message : 'ไม่สามารถดึงข้อมูล Bitkub LUNA_THB ได้';
+      return res.status(502).json({ success: false, error: msg });
+    }
+  });
+
+  // API: Server-Side Cron Scanner for Bitkub LUNA_THB 4H (24/7 Crypto)
+  app.all('/api/cron/luna', async (req, res) => {
+    try {
+      const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
+      if (configuredCronSecret) {
+        const providedSecret = String(
+          req.query.secret ||
+            req.headers['x-cron-secret'] ||
+            (req.headers.authorization?.startsWith('Bearer ')
+              ? req.headers.authorization.slice(7)
+              : '') ||
+            ''
+        ).trim();
+        if (providedSecret !== configuredCronSecret) {
+          return res.status(401).json({
+            success: false,
+            error: 'Unauthorized cron request: invalid secret'
+          });
+        }
+      }
+
+      const forceType = String(req.query.force || '').toUpperCase();
+      const notifyMode = String(req.query.notify || 'telegram').toLowerCase();
+      const { candles, ticker } = await fetchBitkubLuna4HData();
+
+      const evaluation = evaluateBitkubLuna4H({
+        candles,
+        liveLastPrice: ticker.last,
+        lastAlertKey: cronState.lastLunaAlertKey
+      });
+
+      const { envBotToken, envChatId } = getEnvTelegramCredentials();
+      const canNotifyTelegram = notifyMode !== 'none' && Boolean(envBotToken && envChatId);
+
+      let dispatchResult: Record<string, unknown> = { skipped: true };
+      const shouldSend =
+        evaluation.ready &&
+        ((evaluation.signal !== 'NONE' && !evaluation.duplicateBlocked) ||
+          forceType === 'BUY' ||
+          forceType === 'SELL');
+
+      if (shouldSend) {
+        const direction: 'BUY' | 'SELL' =
+          forceType === 'BUY'
+            ? 'BUY'
+            : forceType === 'SELL'
+            ? 'SELL'
+            : evaluation.signal === 'SELL'
+            ? 'SELL'
+            : 'BUY';
+        if (canNotifyTelegram) {
+          const msg = formatTelegramLunaMessage({
+            evaluation,
+            direction,
+            isManualTest: forceType === 'BUY' || forceType === 'SELL'
+          });
+          const tgRes = await dispatchTelegramSend({ message: msg, parseMode: 'HTML' });
+          dispatchResult = tgRes.body;
+          if (tgRes.body.success && forceType !== 'BUY' && forceType !== 'SELL' && evaluation.alertKey) {
+            cronState.lastLunaAlertKey = evaluation.alertKey;
+          }
+        } else {
+          dispatchResult = {
+            skipped: true,
+            reason: 'Telegram env credentials not configured'
+          };
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        exchange: 'Bitkub',
+        symbol: 'LUNA_THB',
+        timeframe: '4H',
+        barsCount: evaluation.barsCount,
+        lastPrice: evaluation.lastPrice,
+        trendState: evaluation.trendState,
+        trendLabel: evaluation.trendLabel,
+        indicators: {
+          ema20: evaluation.ema20,
+          ema50: evaluation.ema50,
+          ema200: evaluation.ema200,
+          distanceFromEma200Pct: evaluation.distanceFromEma200Pct,
+          rsiPrev: evaluation.rsiPrev,
+          rsiCurr: evaluation.rsiCurr,
+          atr14: evaluation.atr14,
+          volumeRatio: evaluation.volumeRatio
+        },
+        tradePlan: evaluation.tradePlan,
+        signal: evaluation.signal,
+        duplicateBlocked: evaluation.duplicateBlocked,
+        dispatch: dispatchResult,
+        checkedAt: new Date().toISOString()
+      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Bitkub LUNA cron scan failed';
       return res.status(502).json({ success: false, error: msg });
     }
   });

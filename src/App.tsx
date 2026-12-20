@@ -9,6 +9,12 @@ import type {
   UsdThbQuote,
   XauSpotQuote
 } from './types/trading';
+import type {
+  LunaCandle,
+  LunaEvaluation,
+  LunaLogEntry,
+  LunaTickerQuote
+} from './types/luna';
 import {
   DEFAULT_MEGOLD_SETTINGS,
   evaluateMeGoldMacro,
@@ -16,8 +22,10 @@ import {
   formatTelegramMacroSignalMessage,
   formatTelegramMorningReport,
   formatTelegramTestMessage,
+  getThailandTimeInfo,
   playSignalChime
 } from './utils/meGoldEngine';
+import { evaluateBitkubLuna4H, formatTelegramLunaMessage } from './utils/lunaEngine';
 import { Navbar, type AppTab } from './components/Navbar';
 import { PriceSummaryCards } from './components/PriceSummaryCards';
 import { TradePlanCards } from './components/TradePlanCards';
@@ -27,6 +35,7 @@ import { SignalAutomationPanel } from './components/SignalAutomationPanel';
 import { TradeLogView } from './components/TradeLogView';
 import { ScannerSettingsView } from './components/ScannerSettingsView';
 import { TelegramNotifyModal } from './components/TelegramNotifyModal';
+import { BitkubLunaView } from './components/BitkubLunaView';
 
 const STORAGE_SETTINGS_KEY = 'megold_9999_macro_settings_v3';
 const LEGACY_SETTINGS_KEYS = ['megold_9999_1h_settings_v2', 'megold_1h_settings_v1'];
@@ -34,6 +43,8 @@ const STORAGE_LOGS_KEY = 'megold_9999_macro_logs_v3';
 const STORAGE_LAST_ALERT_KEY = 'megold_9999_macro_last_alert_at_v3';
 const STORAGE_LAST_SELL_ALERT_KEY = 'megold_9999_macro_last_sell_alert_at_v3';
 const STORAGE_MORNING_DATE_KEY = 'megold_9999_macro_last_morning_date_v3';
+const STORAGE_LUNA_LOGS_KEY = 'megold_luna_4h_logs_v1';
+const STORAGE_LUNA_LAST_ALERT_KEY = 'megold_luna_4h_last_alert_key_v1';
 const REFRESH_INTERVAL_SEC = 60;
 
 function loadStoredSettings(): MeGoldSettings {
@@ -80,6 +91,17 @@ function loadStoredLogs(): TradeLogEntry[] {
   }
 }
 
+function loadStoredLunaLogs(): LunaLogEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_LUNA_LOGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 100) : [];
+  } catch {
+    return [];
+  }
+}
+
 function loadStoredNumber(key: string): number {
   try {
     const val = Number(localStorage.getItem(key) || '0');
@@ -119,6 +141,17 @@ export function App() {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [marketError, setMarketError] = useState<string | null>(null);
 
+  // Bitkub LUNA_THB 4H Scanner state (shares Telegram settings & 60s auto-refresh)
+  const [lunaCandles, setLunaCandles] = useState<LunaCandle[]>([]);
+  const [lunaTicker, setLunaTicker] = useState<LunaTickerQuote | null>(null);
+  const [isLoadingLuna, setIsLoadingLuna] = useState<boolean>(true);
+  const [isRefreshingLuna, setIsRefreshingLuna] = useState<boolean>(false);
+  const [lunaError, setLunaError] = useState<string | null>(null);
+  const [lunaLogs, setLunaLogs] = useState<LunaLogEntry[]>(loadStoredLunaLogs);
+  const [lastLunaAlertKey, setLastLunaAlertKey] = useState<string>(() =>
+    loadStoredString(STORAGE_LUNA_LAST_ALERT_KEY)
+  );
+
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [secondsToNextRefresh, setSecondsToNextRefresh] = useState<number>(REFRESH_INTERVAL_SEC);
 
@@ -135,6 +168,7 @@ export function App() {
   const inFlightMorningRef = useRef<string>('');
   const inFlightSignalRef = useRef<string>('');
   const inFlightSellSignalRef = useRef<string>('');
+  const inFlightLunaRef = useRef<string>('');
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((ok: boolean, text: string) => {
@@ -203,6 +237,22 @@ export function App() {
     }
   }, [lastMorningReportDate]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_LUNA_LOGS_KEY, JSON.stringify(lunaLogs.slice(0, 100)));
+    } catch {
+      // Ignore
+    }
+  }, [lunaLogs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_LUNA_LAST_ALERT_KEY, lastLunaAlertKey);
+    } catch {
+      // Ignore
+    }
+  }, [lastLunaAlertKey]);
+
   const updateSettings = useCallback((partial: Partial<MeGoldSettings>) => {
     setSettings(prev => ({ ...prev, ...partial }));
   }, []);
@@ -254,11 +304,33 @@ export function App() {
     }
   }, []);
 
+  // Fetch real-time Bitkub LUNA_THB 4H candles (250+ bars) + live ticker via server proxy
+  const fetchLunaData = useCallback(async (isInitial = false) => {
+    if (!isInitial) setIsRefreshingLuna(true);
+    try {
+      const res = await fetch('/api/market/bitkub-luna', { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'ไม่สามารถดึงข้อมูล Bitkub LUNA_THB ได้');
+      }
+      setLunaCandles(Array.isArray(data.candles) ? data.candles : []);
+      setLunaTicker(data.ticker || null);
+      setLunaError(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'ดึงข้อมูล Bitkub LUNA_THB ไม่สำเร็จ';
+      setLunaError(msg);
+    } finally {
+      setIsLoadingLuna(false);
+      setIsRefreshingLuna(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetchMarketData(true);
-  }, [fetchMarketData]);
+    fetchLunaData(true);
+  }, [fetchMarketData, fetchLunaData]);
 
-  // 1-second clock & 60-second auto-refresh countdown
+  // 1-second clock & shared 60-second auto-refresh countdown for both ME GOLD and Bitkub LUNA
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNowTick(Date.now());
@@ -266,13 +338,14 @@ export function App() {
         if (!settings.autoScanEnabled) return prev;
         if (prev <= 1) {
           fetchMarketData(false);
+          fetchLunaData(false);
           return REFRESH_INTERVAL_SEC;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [settings.autoScanEnabled, fetchMarketData]);
+  }, [settings.autoScanEnabled, fetchMarketData, fetchLunaData]);
 
   // Core Macro Trend (1D Trend + 4H Dip Entry + 1D Overbought Macro Sell) Evaluation
   const evaluation: MeGoldEvaluation = useMemo(() => {
@@ -287,6 +360,15 @@ export function App() {
       nowMs: nowTick
     });
   }, [candles4H, candles1D, quote, usdThb, settings, lastSignalAlertAt, lastSellSignalAlertAt, nowTick]);
+
+  // Bitkub LUNA_THB 4H Strict Major Trend Evaluation
+  const lunaEvaluation: LunaEvaluation = useMemo(() => {
+    return evaluateBitkubLuna4H({
+      candles: lunaCandles,
+      liveLastPrice: lunaTicker?.last ?? 0,
+      lastAlertKey: lastLunaAlertKey
+    });
+  }, [lunaCandles, lunaTicker, lastLunaAlertKey]);
 
   const appendTradeLog = useCallback(
     (params: {
@@ -324,6 +406,37 @@ export function App() {
       setTradeLogs(prev => [entry, ...prev].slice(0, 200));
     },
     [settings.multiplier]
+  );
+
+  const appendLunaLog = useCallback(
+    (params: {
+      type: LunaLogEntry['type'];
+      evalSnap: LunaEvaluation;
+      telegramSent: boolean;
+      telegramStatus: string;
+      reason: string;
+    }) => {
+      const { type, evalSnap, telegramSent, telegramStatus, reason } = params;
+      const thNow = getThailandTimeInfo();
+      const entry: LunaLogEntry = {
+        id: `luna_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toISOString(),
+        thailandTime: `${thNow.dateKey} ${thNow.timeText}`,
+        type,
+        price: evalSnap.lastPrice,
+        trendLabel: evalSnap.trendLabel,
+        rsiCurr: evalSnap.rsiCurr,
+        volumeRatio: evalSnap.volumeRatio,
+        tp1: evalSnap.tradePlan.tp1,
+        tp2: evalSnap.tradePlan.tp2,
+        sl: evalSnap.tradePlan.sl,
+        telegramSent,
+        telegramStatus,
+        reason
+      };
+      setLunaLogs(prev => [entry, ...prev].slice(0, 100));
+    },
+    []
   );
 
   const sendTelegramMessage = useCallback(
@@ -498,6 +611,61 @@ export function App() {
     showToast
   ]);
 
+  // Automatic Bitkub LUNA/THB 4H Signal Alert (24/7 Crypto) + Anti-Duplicate Bar Guard
+  useEffect(() => {
+    if (!lunaEvaluation.ready) return;
+    if (lunaEvaluation.signal === 'NONE') return;
+    if (lunaEvaluation.duplicateBlocked || !lunaEvaluation.alertKey) return;
+    if (inFlightLunaRef.current === lunaEvaluation.alertKey) return;
+
+    inFlightLunaRef.current = lunaEvaluation.alertKey;
+    setLastLunaAlertKey(lunaEvaluation.alertKey);
+
+    const direction: 'BUY' | 'SELL' = lunaEvaluation.signal === 'SELL' ? 'SELL' : 'BUY';
+    if (settings.soundEnabled) {
+      playSignalChime(direction === 'BUY' ? 'STRONG_MACRO_BUY' : 'MACRO_SELL');
+    }
+
+    if (settings.autoTelegramEnabled && hasTelegramConfigured) {
+      const msg = formatTelegramLunaMessage({
+        evaluation: lunaEvaluation,
+        direction
+      });
+      sendTelegramMessage(msg).then(res => {
+        appendLunaLog({
+          type: direction,
+          evalSnap: lunaEvaluation,
+          telegramSent: res.ok,
+          telegramStatus: res.message,
+          reason: lunaEvaluation.signalReason
+        });
+        showToast(
+          res.ok,
+          res.ok
+            ? `ส่งสัญญาณ Bitkub LUNA/THB (${direction}) เข้า Telegram เรียบร้อยแล้ว`
+            : `พบสัญญาณ LUNA/THB (${direction}) แต่ส่ง Telegram ไม่สำเร็จ: ${res.message}`
+        );
+      });
+    } else {
+      appendLunaLog({
+        type: direction,
+        evalSnap: lunaEvaluation,
+        telegramSent: false,
+        telegramStatus: 'ปิดการส่งอัตโนมัติหรือยังไม่ได้ตั้งค่า Telegram',
+        reason: lunaEvaluation.signalReason
+      });
+      showToast(true, `ตรวจพบสัญญาณ Bitkub LUNA/THB (${direction}) บนกราฟ 4H แล้ว`);
+    }
+  }, [
+    lunaEvaluation,
+    settings.autoTelegramEnabled,
+    settings.soundEnabled,
+    hasTelegramConfigured,
+    sendTelegramMessage,
+    appendLunaLog,
+    showToast
+  ]);
+
   const handleManualMorningReport = async () => {
     if (!evaluation.ready) return;
     const msg = formatTelegramMorningReport({ evaluation, settings });
@@ -551,6 +719,32 @@ export function App() {
     showToast(res.ok, res.ok ? 'ทดสอบส่งสัญญาณ MACRO SELL (1D Overbought) เข้า Telegram สำเร็จ' : res.message);
   };
 
+  const handleTestLunaAlert = async (direction: 'BUY' | 'SELL') => {
+    if (!lunaEvaluation.ready) return;
+    const msg = formatTelegramLunaMessage({
+      evaluation: lunaEvaluation,
+      direction,
+      isManualTest: true
+    });
+    const res = await sendTelegramMessage(msg);
+    appendLunaLog({
+      type: direction === 'BUY' ? 'TEST_BUY' : 'TEST_SELL',
+      evalSnap: lunaEvaluation,
+      telegramSent: res.ok,
+      telegramStatus: res.message,
+      reason: `ทดสอบส่งแจ้งเตือน Bitkub LUNA/THB (${direction}) ด้วยตนเอง`
+    });
+    if (res.ok && settings.soundEnabled) {
+      playSignalChime(direction === 'BUY' ? 'STRONG_MACRO_BUY' : 'MACRO_SELL');
+    }
+    showToast(
+      res.ok,
+      res.ok
+        ? `ทดสอบส่งแจ้งเตือน LUNA/THB (${direction}) เข้า Telegram สำเร็จ`
+        : res.message
+    );
+  };
+
   const handleTestTelegram = async (botToken: string, chatId: string) => {
     const msg = formatTelegramTestMessage({ evaluation, settings });
     const res = await sendTelegramMessage(msg, botToken, chatId);
@@ -565,7 +759,7 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0b0e14] text-slate-200 flex flex-col">
+    <div className="min-h-screen bg-[#0b0e14] text-slate-200 flex flex-col overflow-x-hidden">
       <Navbar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
@@ -573,7 +767,7 @@ export function App() {
         onOpenTelegramModal={() => setTelegramModalOpen(true)}
       />
 
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 lg:px-6 py-5 space-y-5">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-4 lg:px-6 pt-3.5 sm:pt-5 pb-24 md:pb-6 space-y-4 sm:space-y-5">
         {marketError && (
           <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-300 text-xs flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -670,6 +864,34 @@ export function App() {
               </div>
             </div>
           </>
+        )}
+
+        {activeTab === 'luna' && (
+          <BitkubLunaView
+            candles={lunaCandles}
+            ticker={lunaTicker}
+            evaluation={lunaEvaluation}
+            settings={settings}
+            telegramEnvStatus={telegramEnvStatus}
+            logs={lunaLogs}
+            isLoading={isLoadingLuna}
+            isRefreshing={isRefreshingLuna}
+            error={lunaError}
+            secondsToNextRefresh={secondsToNextRefresh}
+            isSendingTelegram={isSendingTelegram}
+            onManualRefresh={() => fetchLunaData(false)}
+            onTestLunaAlert={handleTestLunaAlert}
+            onResetDuplicateLock={() => {
+              setLastLunaAlertKey('');
+              inFlightLunaRef.current = '';
+              showToast(true, 'รีเซ็ตระบบกันส่งซ้ำ LUNA/THB เรียบร้อยแล้ว');
+            }}
+            onClearLogs={() => {
+              setLunaLogs([]);
+              showToast(true, 'ล้างประวัติสัญญาณ LUNA/THB แล้ว');
+            }}
+            onOpenTelegramModal={() => setTelegramModalOpen(true)}
+          />
         )}
 
         {activeTab === 'tradelog' && (
