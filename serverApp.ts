@@ -12,6 +12,7 @@ import {
   getThailandTimeInfo
 } from './src/utils/meGoldEngine.js';
 import { evaluateBitkubLuna4H, formatTelegramLunaMessage } from './src/utils/lunaEngine.js';
+import cronLunaHandler from './api/cron-luna.js';
 
 dotenv.config();
 
@@ -1002,6 +1003,11 @@ export function createApiApp(): express.Express {
       const msg = error instanceof Error ? error.message : 'Bitkub LUNA cron scan failed';
       return res.status(502).json({ success: false, error: msg });
     }
+  });
+
+  // API: Vercel-compatible standalone LUNA/THB 4H Cron endpoint (/api/cron-luna & ?test=1)
+  app.all('/api/cron-luna', (req, res) => {
+    void cronLunaHandler(req, res);
   });
 
   // API: Server-Side Cron Scanner for ME GOLD 99.99% Macro Trend (4H & 1D) + Weekend Filter + 24H Cooldown
