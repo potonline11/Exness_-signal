@@ -2,12 +2,13 @@ import React from 'react';
 import {
   Activity,
   ClipboardList,
+  Globe,
   Send,
   SlidersHorizontal,
   TrendingUp
 } from 'lucide-react';
 
-export type AppTab = 'terminal' | 'luna' | 'tradelog' | 'settings';
+export type AppTab = 'terminal' | 'luna' | 'dr80' | 'tradelog' | 'settings';
 
 interface NavbarProps {
   activeTab: AppTab;
@@ -30,6 +31,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   }> = [
     { id: 'terminal', label: 'ME GOLD 99.99%', mobileLabel: 'ME GOLD', icon: TrendingUp },
     { id: 'luna', label: 'Bitkub LUNA Scanner', mobileLabel: 'LUNA 4H', icon: Activity },
+    { id: 'dr80', label: 'DR80 Scanner', mobileLabel: 'DR80', icon: Globe },
     {
       id: 'tradelog',
       label: tradeLogCount > 0 ? `Trade Log (${tradeLogCount})` : 'Trade Log',
@@ -93,13 +95,13 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
       </header>
 
-      {/* Mobile Bottom Thumb Navigation Bar (4 evenly distributed >= 44px touch targets) */}
+      {/* Mobile Bottom Thumb Navigation Bar (5 evenly distributed >= 44px touch targets) */}
       <nav
         aria-label="Mobile Navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0b0f17]/95 backdrop-blur-md border-t border-slate-800/90"
         style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
       >
-        <div className="grid grid-cols-4 h-16">
+        <div className="grid grid-cols-5 h-16">
           {navItems.map(item => {
             const active = activeTab === item.id;
             const Icon = item.icon;

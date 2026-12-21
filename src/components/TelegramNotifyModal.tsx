@@ -49,11 +49,24 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
   if (!isOpen) return null;
 
   const isLunaTab = activeTab === 'luna';
+  const isDr80Tab = activeTab === 'dr80';
+  const activeChatId = isDr80Tab ? settings.telegramChatIdDr ?? '' : settings.telegramChatId;
+  const activeEnvConfigured = isDr80Tab
+    ? Boolean(telegramEnvStatus.configuredDrViaEnv)
+    : telegramEnvStatus.configuredViaEnv;
+  const activeMaskedChatId = isDr80Tab
+    ? telegramEnvStatus.maskedChatIdDr || ''
+    : telegramEnvStatus.maskedChatId;
+
   const cronUrl =
     typeof window !== 'undefined'
-      ? isLunaTab
+      ? isDr80Tab
+        ? `${window.location.origin}/api/cron-dr`
+        : isLunaTab
         ? `${window.location.origin}/api/cron/luna`
         : `${window.location.origin}/api/cron/scan?multiplier=${settings.multiplier}&cooldownHours=${settings.cooldownHours}`
+      : isDr80Tab
+      ? '/api/cron-dr'
       : isLunaTab
       ? '/api/cron/luna'
       : '/api/cron/scan';
@@ -61,7 +74,7 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
   const handleTest = async () => {
     setTesting(true);
     setFeedback(null);
-    const res = await onTestTelegram(settings.telegramBotToken, settings.telegramChatId);
+    const res = await onTestTelegram(settings.telegramBotToken, activeChatId);
     setFeedback({ ok: res.ok, text: res.message });
     setTesting(false);
   };
@@ -120,12 +133,16 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
           <div>
             <h2 id="telegram-modal-title" className="text-base font-bold text-white">
-              {isLunaTab
+              {isDr80Tab
+                ? 'ตั้งค่าการแจ้งเตือน Telegram — DR80 Scanner (Spot Buy-Only)'
+                : isLunaTab
                 ? 'ตั้งค่าการแจ้งเตือน Telegram — Bitkub LUNA/THB (4H Spot Buy-Only)'
                 : 'ตั้งค่าการแจ้งเตือน Telegram — ME GOLD 99.99% Macro (4H & 1D)'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              {isLunaTab
+              {isDr80Tab
+                ? 'คัดแจ้งเตือนเฉพาะ Top 1 Pick (BUY) ตัวเดียว และเป้าหมาย TP (+25%) ช่วง 19:00–03:00 น. (จันทร์–ศุกร์)'
+                : isLunaTab
                 ? 'ส่งรายงาน LUNA/THB 4H (TP เดียว +25% · ไม่มี SL · โหมดเงียบอัตโนมัติ + Cooldown 24 ชม.)'
                 : 'แจ้งเตือน STRONG MACRO BUY (+10% / +20%) จันทร์–ศุกร์ · ปุ่มทดสอบใช้งานได้ตลอดเวลา'}
             </p>
@@ -145,19 +162,24 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
           <div className="p-3.5 rounded-lg bg-[#0d131f] border border-slate-800 flex items-start gap-3">
             <ShieldCheck
               className={`w-4 h-4 mt-0.5 shrink-0 ${
-                telegramEnvStatus.configuredViaEnv ? 'text-emerald-400' : 'text-amber-400'
+                activeEnvConfigured ? 'text-emerald-400' : 'text-amber-400'
               }`}
             />
             <div className="text-xs space-y-1">
               <p className="font-semibold text-slate-200">
-                {telegramEnvStatus.configuredViaEnv
-                  ? `ตรวจพบ Environment Secrets บนเซิร์ฟเวอร์แล้ว (Chat: ${telegramEnvStatus.maskedChatId})`
+                {activeEnvConfigured
+                  ? `ตรวจพบ Environment Secrets บนเซิร์ฟเวอร์แล้ว (Chat: ${activeMaskedChatId})`
+                  : isDr80Tab
+                  ? 'ยังไม่ได้ตั้งค่า TELEGRAM_CHAT_ID_DR บนเซิร์ฟเวอร์'
                   : 'ยังไม่ได้ตั้งค่า Environment Secrets บนเซิร์ฟเวอร์'}
               </p>
               <p className="text-slate-400 leading-relaxed">
                 เพื่อความปลอดภัย ระบบจะไม่ฝัง Bot Token ไว้ในซอร์สโค้ด คุณสามารถกรอก Bot Token และ Chat ID ด้านล่างเพื่อใช้งานทันที หรือกำหนดผ่านตัวแปร{' '}
                 <code className="font-mono-numbers text-slate-200">TELEGRAM_BOT_TOKEN</code> และ{' '}
-                <code className="font-mono-numbers text-slate-200">TELEGRAM_CHAT_ID</code> ใน Environment Secrets
+                <code className="font-mono-numbers text-slate-200">
+                  {isDr80Tab ? 'TELEGRAM_CHAT_ID_DR' : 'TELEGRAM_CHAT_ID'}
+                </code>{' '}
+                ใน Environment Secrets
               </p>
             </div>
           </div>
@@ -192,7 +214,9 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="tg-chat-id" className="text-xs font-semibold text-slate-300">
-                Telegram Chat ID / Group ID
+                {isDr80Tab
+                  ? 'Telegram Chat ID สำหรับ DR80 (เว้นว่างเพื่อใช้ TELEGRAM_CHAT_ID_DR)'
+                  : 'Telegram Chat ID / Group ID'}
               </label>
               <button
                 type="button"
@@ -208,9 +232,19 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
               id="tg-chat-id"
               type="text"
               autoComplete="off"
-              placeholder="เช่น -1004337812119 หรือ @channelname"
-              value={settings.telegramChatId}
-              onChange={e => onUpdateSettings({ telegramChatId: e.target.value })}
+              placeholder={
+                isDr80Tab
+                  ? 'เว้นว่างเพื่อใช้ TELEGRAM_CHAT_ID_DR หรือกรอก Chat ID เฉพาะห้อง DR80'
+                  : 'เช่น -1004337812119 หรือ @channelname'
+              }
+              value={activeChatId}
+              onChange={e =>
+                onUpdateSettings(
+                  isDr80Tab
+                    ? { telegramChatIdDr: e.target.value }
+                    : { telegramChatId: e.target.value }
+                )
+              }
               className="w-full px-3 py-2.5 text-sm font-mono-numbers bg-[#0b0f17] border border-slate-700 focus:border-amber-400 rounded-lg text-white placeholder:text-slate-600 focus:outline-none"
             />
 
@@ -222,7 +256,11 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
                     <button
                       key={g.id}
                       type="button"
-                      onClick={() => onUpdateSettings({ telegramChatId: g.id })}
+                      onClick={() =>
+                        onUpdateSettings(
+                          isDr80Tab ? { telegramChatIdDr: g.id } : { telegramChatId: g.id }
+                        )
+                      }
                       className="flex items-center justify-between px-3 py-2 text-xs bg-[#0b0f17] hover:bg-slate-800 border border-slate-700 rounded-lg text-left cursor-pointer"
                     >
                       <span className="font-medium text-slate-200 truncate">{g.title}</span>
@@ -255,7 +293,9 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
               onClick={handleTest}
               disabled={testing}
               className={`flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-950 rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
-                isLunaTab
+                isDr80Tab
+                  ? 'bg-sky-400 hover:bg-sky-300'
+                  : isLunaTab
                   ? 'bg-emerald-400 hover:bg-emerald-300'
                   : 'bg-amber-400 hover:bg-amber-300'
               }`}
@@ -264,6 +304,8 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
               <span>
                 {testing
                   ? 'กำลังส่งข้อความทดสอบ...'
+                  : isDr80Tab
+                  ? 'ส่งรายงาน DR80 Scanner'
                   : isLunaTab
                   ? 'ส่งรายงาน LUNA/THB (4H)'
                   : 'ส่งรายงาน ME GOLD 99.99%'}
@@ -281,7 +323,9 @@ export const TelegramNotifyModal: React.FC<TelegramNotifyModalProps> = ({
           {/* 24/7 Cron Automation Endpoint */}
           <div className="pt-4 border-t border-slate-800 space-y-2">
             <p className="text-xs font-semibold text-slate-300">
-              URL สำหรับตั้ง Cron Job สแกน 24 ชม. แม้ออกจากหน้าเว็บ
+              {isDr80Tab
+                ? 'Vercel Cron Endpoint (ทุก 1 ชม. 19:00–03:00 น. จันทร์–ศุกร์ · แจ้งเตือนเฉพาะ BUY / TP +25%)'
+                : 'URL สำหรับตั้ง Cron Job สแกน 24 ชม. แม้ออกจากหน้าเว็บ'}
             </p>
             <div className="flex items-center gap-2">
               <input

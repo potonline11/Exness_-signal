@@ -44,6 +44,7 @@ export interface MeGoldSettings {
   soundEnabled: boolean;
   telegramBotToken: string;
   telegramChatId: string;
+  telegramChatIdDr?: string;
 }
 
 export interface BollingerPoint {
@@ -163,4 +164,7 @@ export interface TelegramEnvStatus {
   hasEnvChatId: boolean;
   configuredViaEnv: boolean;
   maskedChatId: string;
+  hasEnvChatIdDr?: boolean;
+  configuredDrViaEnv?: boolean;
+  maskedChatIdDr?: string;
 }

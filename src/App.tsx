@@ -15,6 +15,11 @@ import type {
   LunaLogEntry,
   LunaTickerQuote
 } from './types/luna';
+import type {
+  Dr80ActivePosition,
+  Dr80EventLogEntry,
+  Dr80ScanResponse
+} from './types/dr80';
 import {
   DEFAULT_MEGOLD_SETTINGS,
   evaluateMeGoldMacro,
@@ -26,6 +31,10 @@ import {
   playSignalChime
 } from './utils/meGoldEngine';
 import { evaluateBitkubLuna4H, formatTelegramLunaMessage } from './utils/lunaEngine';
+import {
+  formatDr80EventTelegramMessage,
+  formatDr80TestTelegramMessage
+} from './utils/dr80Engine';
 import { Navbar, type AppTab } from './components/Navbar';
 import { PriceSummaryCards } from './components/PriceSummaryCards';
 import { TradePlanCards } from './components/TradePlanCards';
@@ -36,6 +45,7 @@ import { TradeLogView } from './components/TradeLogView';
 import { ScannerSettingsView } from './components/ScannerSettingsView';
 import { TelegramNotifyModal } from './components/TelegramNotifyModal';
 import { BitkubLunaView } from './components/BitkubLunaView';
+import { Dr80ScannerView } from './components/Dr80ScannerView';
 
 const STORAGE_SETTINGS_KEY = 'megold_9999_macro_settings_v3';
 const LEGACY_SETTINGS_KEYS = ['megold_9999_1h_settings_v2', 'megold_1h_settings_v1'];
@@ -45,6 +55,9 @@ const STORAGE_LAST_SELL_ALERT_KEY = 'megold_9999_macro_last_sell_alert_at_v3';
 const STORAGE_MORNING_DATE_KEY = 'megold_9999_macro_last_morning_date_v3';
 const STORAGE_LUNA_LOGS_KEY = 'megold_luna_4h_logs_v2';
 const STORAGE_LUNA_LAST_BUY_AT_KEY = 'megold_luna_4h_last_buy_at_v2';
+const STORAGE_DR80_POSITIONS_KEY = 'megold_dr80_active_positions_v1';
+const STORAGE_DR80_COST_BASIS_KEY = 'megold_dr80_cost_basis_v1';
+const STORAGE_DR80_LOGS_KEY = 'megold_dr80_logs_v1';
 const REFRESH_INTERVAL_SEC = 60;
 
 function loadStoredSettings(): MeGoldSettings {
@@ -102,6 +115,47 @@ function loadStoredLunaLogs(): LunaLogEntry[] {
   }
 }
 
+function loadStoredDr80Positions(): Record<string, Dr80ActivePosition> {
+  try {
+    const raw = localStorage.getItem(STORAGE_DR80_POSITIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, Dr80ActivePosition>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadStoredDr80Logs(): Dr80EventLogEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_DR80_LOGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 100) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadStoredDr80CostBasis(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(STORAGE_DR80_COST_BASIS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Number(v);
+      if (k && Number.isFinite(n) && n > 0) clean[k] = Number(n.toFixed(2));
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
 function loadStoredNumber(key: string): number {
   try {
     const val = Number(localStorage.getItem(key) || '0');
@@ -152,6 +206,19 @@ export function App() {
     loadStoredNumber(STORAGE_LUNA_LAST_BUY_AT_KEY)
   );
 
+  // DR80 Top 1 Best Pick (Spot Buy-Only + My Position Tracker) state
+  const [dr80Scan, setDr80Scan] = useState<Dr80ScanResponse | null>(null);
+  const [dr80Positions, setDr80Positions] = useState<Record<string, Dr80ActivePosition>>(
+    loadStoredDr80Positions
+  );
+  const [dr80CostBasis, setDr80CostBasis] = useState<Record<string, number>>(
+    loadStoredDr80CostBasis
+  );
+  const [dr80Logs, setDr80Logs] = useState<Dr80EventLogEntry[]>(loadStoredDr80Logs);
+  const [isLoadingDr80, setIsLoadingDr80] = useState<boolean>(true);
+  const [isRefreshingDr80, setIsRefreshingDr80] = useState<boolean>(false);
+  const [dr80Error, setDr80Error] = useState<string | null>(null);
+
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [secondsToNextRefresh, setSecondsToNextRefresh] = useState<number>(REFRESH_INTERVAL_SEC);
 
@@ -161,7 +228,10 @@ export function App() {
     hasEnvBotToken: false,
     hasEnvChatId: false,
     configuredViaEnv: false,
-    maskedChatId: ''
+    maskedChatId: '',
+    hasEnvChatIdDr: false,
+    configuredDrViaEnv: false,
+    maskedChatIdDr: ''
   });
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -169,6 +239,9 @@ export function App() {
   const inFlightSignalRef = useRef<string>('');
   const inFlightSellSignalRef = useRef<string>('');
   const inFlightLunaRef = useRef<string>('');
+  const dr80PositionsRef = useRef<Record<string, Dr80ActivePosition>>(dr80Positions);
+  const dr80CostBasisRef = useRef<Record<string, number>>(dr80CostBasis);
+  const dr80SentKeysRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((ok: boolean, text: string) => {
@@ -253,6 +326,32 @@ export function App() {
     }
   }, [lastLunaBuyAlertAt]);
 
+  useEffect(() => {
+    dr80PositionsRef.current = dr80Positions;
+    try {
+      localStorage.setItem(STORAGE_DR80_POSITIONS_KEY, JSON.stringify(dr80Positions));
+    } catch {
+      // Ignore
+    }
+  }, [dr80Positions]);
+
+  useEffect(() => {
+    dr80CostBasisRef.current = dr80CostBasis;
+    try {
+      localStorage.setItem(STORAGE_DR80_COST_BASIS_KEY, JSON.stringify(dr80CostBasis));
+    } catch {
+      // Ignore
+    }
+  }, [dr80CostBasis]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_DR80_LOGS_KEY, JSON.stringify(dr80Logs.slice(0, 100)));
+    } catch {
+      // Ignore
+    }
+  }, [dr80Logs]);
+
   const updateSettings = useCallback((partial: Partial<MeGoldSettings>) => {
     setSettings(prev => ({ ...prev, ...partial }));
   }, []);
@@ -261,7 +360,8 @@ export function App() {
     setSettings(prev => ({
       ...DEFAULT_MEGOLD_SETTINGS,
       telegramBotToken: prev.telegramBotToken,
-      telegramChatId: prev.telegramChatId
+      telegramChatId: prev.telegramChatId,
+      telegramChatIdDr: prev.telegramChatIdDr
     }));
     showToast(
       true,
@@ -325,12 +425,192 @@ export function App() {
     }
   }, []);
 
+  const appendDr80Log = useCallback(
+    (params: {
+      symbol: string;
+      ticker: string;
+      event: Dr80EventLogEntry['event'];
+      drPriceThb: number;
+      parentPriceUsd: number;
+      pnlPct: number;
+      telegramSent: boolean;
+      telegramStatus: string;
+      message: string;
+    }) => {
+      const thNow = getThailandTimeInfo();
+      const entry: Dr80EventLogEntry = {
+        id: `dr80_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toISOString(),
+        thailandTime: `${thNow.dateKey} ${thNow.timeText}`,
+        ...params
+      };
+      setDr80Logs(prev => [entry, ...prev].slice(0, 100));
+    },
+    []
+  );
+
+  const sendTelegramMessage = useCallback(
+    async (
+      message: string,
+      overrideToken?: string,
+      overrideChatId?: string,
+      channel: 'default' | 'dr80' = 'default'
+    ): Promise<{ ok: boolean; message: string }> => {
+      setIsSendingTelegram(true);
+      try {
+        const defaultChatId =
+          channel === 'dr80' ? settings.telegramChatIdDr || '' : settings.telegramChatId;
+        const res = await fetch('/api/telegram/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            botToken: overrideToken !== undefined ? overrideToken : settings.telegramBotToken,
+            chatId: overrideChatId !== undefined ? overrideChatId : defaultChatId,
+            channel,
+            message,
+            parseMode: 'HTML'
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          return { ok: false, message: data.error || 'ส่งข้อความ Telegram ไม่สำเร็จ' };
+        }
+        return { ok: true, message: data.message || 'ส่งข้อความเข้ากลุ่ม Telegram เรียบร้อยแล้ว' };
+      } catch {
+        return { ok: false, message: 'เชื่อมต่อเซิร์ฟเวอร์ Telegram ไม่สำเร็จ' };
+      } finally {
+        setIsSendingTelegram(false);
+      }
+    },
+    [settings.telegramBotToken, settings.telegramChatId, settings.telegramChatIdDr]
+  );
+
+  const hasDr80TelegramConfigured =
+    Boolean(
+      settings.telegramBotToken.trim() &&
+        (settings.telegramChatIdDr?.trim() || settings.telegramChatId.trim())
+    ) || Boolean(telegramEnvStatus.configuredDrViaEnv || telegramEnvStatus.configuredViaEnv);
+
+  // Fetch DR80 Major Trend Swing scan (preview mode) + handle Anti-Spam BUY/TP1/TP2/SL transitions
+  const fetchDr80Scan = useCallback(
+    async (isInitial = false, triggerAutoAlerts = true) => {
+      if (!isInitial) setIsRefreshingDr80(true);
+      try {
+        const res = await fetch('/api/cron-dr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({
+            mode: 'preview',
+            activePositions: dr80PositionsRef.current,
+            costBasisMap: dr80CostBasisRef.current
+          })
+        });
+        const data = (await res.json()) as Dr80ScanResponse & { error?: string };
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || 'ไม่สามารถดึงข้อมูลหุ้น DR80 ได้');
+        }
+
+        setDr80Scan(data);
+        setDr80Error(null);
+
+        if (triggerAutoAlerts && Array.isArray(data.stocks)) {
+          const topBuy = data.stocks.find(s => s.ok && s.event === 'BUY' && s.isTopPick);
+          const tpHits = data.stocks.filter(s => s.ok && s.event === 'TP_HIT');
+          const actionable = [...(topBuy ? [topBuy] : []), ...tpHits];
+          if (actionable.length > 0) {
+            const nextPositions = { ...dr80PositionsRef.current };
+            let positionsChanged = false;
+
+            for (const stock of actionable) {
+              const dedupeKey = `${stock.symbol}_${stock.event}_${data.session.thailandDateKey}_${stock.activePosition?.openedAt || 'closed'}`;
+              if (dr80SentKeysRef.current.has(dedupeKey)) continue;
+              dr80SentKeysRef.current.add(dedupeKey);
+
+              if (stock.activePosition) {
+                nextPositions[stock.symbol] = stock.activePosition;
+                positionsChanged = true;
+              } else if (nextPositions[stock.symbol]) {
+                delete nextPositions[stock.symbol];
+                positionsChanged = true;
+              }
+
+              if (settings.soundEnabled) {
+                playSignalChime('STRONG_MACRO_BUY');
+              }
+
+              if (settings.autoTelegramEnabled && hasDr80TelegramConfigured) {
+                const msg = formatDr80EventTelegramMessage({
+                  stock,
+                  usdThbRate: data.usdThb.rate,
+                  session: data.session
+                });
+                sendTelegramMessage(msg, undefined, undefined, 'dr80').then(tgRes => {
+                  appendDr80Log({
+                    symbol: stock.symbol,
+                    ticker: stock.ticker,
+                    event: stock.event as Dr80EventLogEntry['event'],
+                    drPriceThb: stock.drPriceThb,
+                    parentPriceUsd: stock.parentPriceUsd,
+                    pnlPct: stock.pnlPct,
+                    telegramSent: tgRes.ok,
+                    telegramStatus: tgRes.message,
+                    message: stock.eventMessage
+                  });
+                  showToast(
+                    tgRes.ok,
+                    tgRes.ok
+                      ? `แจ้งเตือน DR80 (${stock.symbol}: ${stock.event}) เข้า Telegram แล้ว`
+                      : `พบสัญญาณ DR80 ${stock.symbol} แต่ส่ง Telegram ไม่สำเร็จ: ${tgRes.message}`
+                  );
+                });
+              } else {
+                appendDr80Log({
+                  symbol: stock.symbol,
+                  ticker: stock.ticker,
+                  event: stock.event as Dr80EventLogEntry['event'],
+                  drPriceThb: stock.drPriceThb,
+                  parentPriceUsd: stock.parentPriceUsd,
+                  pnlPct: stock.pnlPct,
+                  telegramSent: false,
+                  telegramStatus: 'ปิดส่งอัตโนมัติหรือยังไม่ตั้งค่า Telegram DR80',
+                  message: stock.eventMessage
+                });
+                showToast(true, `พบสัญญาณ DR80 (${stock.symbol}: ${stock.event}) และอัปเดตสถานะแล้ว`);
+              }
+            }
+
+            if (positionsChanged) {
+              dr80PositionsRef.current = nextPositions;
+              setDr80Positions(nextPositions);
+            }
+          }
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'ดึงข้อมูล DR80 Scanner ไม่สำเร็จ';
+        setDr80Error(msg);
+      } finally {
+        setIsLoadingDr80(false);
+        setIsRefreshingDr80(false);
+      }
+    },
+    [
+      settings.soundEnabled,
+      settings.autoTelegramEnabled,
+      hasDr80TelegramConfigured,
+      sendTelegramMessage,
+      appendDr80Log,
+      showToast
+    ]
+  );
+
   useEffect(() => {
     fetchMarketData(true);
     fetchLunaData(true);
-  }, [fetchMarketData, fetchLunaData]);
+    fetchDr80Scan(true, false);
+  }, [fetchMarketData, fetchLunaData, fetchDr80Scan]);
 
-  // 1-second clock & shared 60-second auto-refresh countdown for both ME GOLD and Bitkub LUNA
+  // 1-second clock & shared 60-second auto-refresh countdown for ME GOLD, Bitkub LUNA, and DR80
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNowTick(Date.now());
@@ -339,13 +619,14 @@ export function App() {
         if (prev <= 1) {
           fetchMarketData(false);
           fetchLunaData(false);
+          fetchDr80Scan(false, true);
           return REFRESH_INTERVAL_SEC;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [settings.autoScanEnabled, fetchMarketData, fetchLunaData]);
+  }, [settings.autoScanEnabled, fetchMarketData, fetchLunaData, fetchDr80Scan]);
 
   // Core Macro Trend (1D Trend + 4H Dip Entry + 1D Overbought Macro Sell) Evaluation
   const evaluation: MeGoldEvaluation = useMemo(() => {
@@ -444,38 +725,6 @@ export function App() {
       setLunaLogs(prev => [entry, ...prev].slice(0, 100));
     },
     []
-  );
-
-  const sendTelegramMessage = useCallback(
-    async (
-      message: string,
-      overrideToken?: string,
-      overrideChatId?: string
-    ): Promise<{ ok: boolean; message: string }> => {
-      setIsSendingTelegram(true);
-      try {
-        const res = await fetch('/api/telegram/send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            botToken: overrideToken !== undefined ? overrideToken : settings.telegramBotToken,
-            chatId: overrideChatId !== undefined ? overrideChatId : settings.telegramChatId,
-            message,
-            parseMode: 'HTML'
-          })
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.success) {
-          return { ok: false, message: data.error || 'ส่งข้อความ Telegram ไม่สำเร็จ' };
-        }
-        return { ok: true, message: data.message || 'ส่งข้อความเข้ากลุ่ม Telegram เรียบร้อยแล้ว' };
-      } catch {
-        return { ok: false, message: 'เชื่อมต่อเซิร์ฟเวอร์ Telegram ไม่สำเร็จ' };
-      } finally {
-        setIsSendingTelegram(false);
-      }
-    },
-    [settings.telegramBotToken, settings.telegramChatId]
   );
 
   const hasTelegramConfigured =
@@ -750,8 +999,70 @@ export function App() {
     );
   };
 
+  const handleTestDr80Telegram = async (overrideToken?: string, overrideChatId?: string) => {
+    const thNow = getThailandTimeInfo();
+    const session = dr80Scan?.session ?? {
+      isNightSession: thNow.hour >= 19 || thNow.hour < 3,
+      window: '19:00 - 03:00 น. (Asia/Bangkok)',
+      thailandDateKey: thNow.dateKey,
+      thailandTimeText: thNow.timeText,
+      thailandDayName: thNow.dayName
+    };
+    const stocks = dr80Scan?.stocks ?? [];
+    const rate = dr80Scan?.usdThb?.rate ?? usdThb?.rate ?? 0;
+
+    const msg = formatDr80TestTelegramMessage({
+      stocks,
+      usdThbRate: rate,
+      session,
+      costBasisMap: dr80CostBasisRef.current
+    });
+    const res = await sendTelegramMessage(msg, overrideToken, overrideChatId, 'dr80');
+    appendDr80Log({
+      symbol: 'DR80 (5 หุ้น)',
+      ticker: 'US-DR',
+      event: 'TEST',
+      drPriceThb: stocks[0]?.drPriceThb ?? 0,
+      parentPriceUsd: stocks[0]?.parentPriceUsd ?? 0,
+      pnlPct: 0,
+      telegramSent: res.ok,
+      telegramStatus: res.message,
+      message: 'ส่งรายงานทดสอบ DR80 Scanner (5 หุ้นสหรัฐฯ + สถานะพอร์ต) ผ่าน Telegram'
+    });
+    if (res.ok && settings.soundEnabled) playSignalChime('INFO');
+    return res;
+  };
+
+  const handleSaveDr80CostBasis = (symbol: string, costThb: number) => {
+    const cleanCost = Number(costThb.toFixed(2));
+    const tpThb = Number((cleanCost * 1.25).toFixed(2));
+    setDr80CostBasis(prev => {
+      const next = { ...prev, [symbol]: cleanCost };
+      dr80CostBasisRef.current = next;
+      return next;
+    });
+    showToast(
+      true,
+      `บันทึกราคาทุน ${symbol} ที่ ${cleanCost.toFixed(2)} บ. แล้ว · เป้าทำกำไร TP (+25%) = ${tpThb.toFixed(2)} บ.`
+    );
+  };
+
+  const handleClearDr80CostBasis = (symbol: string) => {
+    setDr80CostBasis(prev => {
+      const next = { ...prev };
+      delete next[symbol];
+      dr80CostBasisRef.current = next;
+      return next;
+    });
+    showToast(true, `ล้างราคาทุนของ ${symbol} เรียบร้อยแล้ว`);
+  };
+
   // Context-aware Telegram test/report sender based on activeTab
   const handleTestTelegram = async (botToken: string, chatId: string) => {
+    if (activeTab === 'dr80') {
+      return handleTestDr80Telegram(botToken, chatId);
+    }
+
     if (activeTab === 'luna') {
       const msg = formatTelegramLunaMessage({
         evaluation: lunaEvaluation,
@@ -913,6 +1224,37 @@ export function App() {
               showToast(true, 'ล้างประวัติสัญญาณ LUNA/THB แล้ว');
             }}
             onOpenTelegramModal={() => setTelegramModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'dr80' && (
+          <Dr80ScannerView
+            scanData={dr80Scan}
+            activePositions={dr80Positions}
+            costBasisMap={dr80CostBasis}
+            logs={dr80Logs}
+            settings={settings}
+            telegramEnvStatus={telegramEnvStatus}
+            isLoading={isLoadingDr80}
+            isRefreshing={isRefreshingDr80}
+            error={dr80Error}
+            secondsToNextRefresh={secondsToNextRefresh}
+            isSendingTelegram={isSendingTelegram}
+            onScanNow={() => fetchDr80Scan(false, true)}
+            onTestDr80Telegram={async () => {
+              const res = await handleTestDr80Telegram();
+              showToast(
+                res.ok,
+                res.ok ? 'ส่งรายงาน DR80 Scanner เข้า Telegram เรียบร้อยแล้ว' : res.message
+              );
+            }}
+            onOpenTelegramModal={() => setTelegramModalOpen(true)}
+            onSaveCostBasis={handleSaveDr80CostBasis}
+            onClearCostBasis={handleClearDr80CostBasis}
+            onClearLogs={() => {
+              setDr80Logs([]);
+              showToast(true, 'ล้างประวัติการแจ้งเตือน DR80 Scanner แล้ว');
+            }}
           />
         )}
 

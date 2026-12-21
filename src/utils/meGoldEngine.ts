@@ -28,7 +28,8 @@ export const DEFAULT_MEGOLD_SETTINGS: MeGoldSettings = {
   autoMorningReportEnabled: true,
   soundEnabled: true,
   telegramBotToken: '',
-  telegramChatId: ''
+  telegramChatId: '',
+  telegramChatIdDr: ''
 };
 
 const THAI_WEEKDAYS = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];

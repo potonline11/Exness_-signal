@@ -4,6 +4,7 @@ import cronScanHandler, { sanitizeErrorMessage } from './api/cron/scan.js';
 import scanHandler from './api/scan.js';
 import cronLunaHandler from './api/cron/luna.js';
 import standaloneCronLunaHandler from './api/cron-luna.js';
+import cronDrHandler from './api/cron-dr.js';
 import meGoldMarketHandler from './api/market/megold.js';
 import bitkubLunaMarketHandler from './api/market/bitkub-luna.js';
 import telegramStatusHandler from './api/telegram/status.js';
@@ -47,6 +48,7 @@ export function createApiApp(): express.Express {
   app.all('/api/scan', wrapHandler(scanHandler));
   app.all('/api/cron/luna', wrapHandler(cronLunaHandler));
   app.all('/api/cron-luna', wrapHandler(standaloneCronLunaHandler));
+  app.all('/api/cron-dr', wrapHandler(cronDrHandler));
   app.all('/api/market/megold', wrapHandler(meGoldMarketHandler));
   app.all('/api/market/bitkub-luna', wrapHandler(bitkubLunaMarketHandler));
   app.all('/api/telegram/status', wrapHandler(telegramStatusHandler));
